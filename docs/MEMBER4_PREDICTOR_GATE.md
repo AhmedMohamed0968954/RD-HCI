@@ -146,11 +146,12 @@ python scripts/member4_gate_summary.py --runs-dir "$EPIC_TEAM/results/sta_memory
 
 ## Limits and future work
 
-- **Hidden test.** Since 22/11 Member 2 also extracts the hidden-test events (separate `*_test*`
-  files); the future branch reads them. The present branch still reads only `sta_obs_tokens.npy`, so
-  on the hidden test it falls back to the last bank clip until the present anchors also read
-  `sta_obs_test_tokens.npy` (Member 3's predict-only mode); `factorized_pred_1664` takes its 7
-  observed tokens from that same present clip.
+- **Hidden test.** Member 2 extracts the 9,668 hidden-test events into separate files
+  (`test_events_index.csv`, `sta_obs_test_tokens.npy`, `sta_pred_test_tokens.npy`,
+  `sta_pred17_1664_test.npy`). `anchors_with_test` chains them to the training-event files, so on the
+  hidden test the present and future branches read the event's own clip, and the memory's probe steps include the hidden-test STA clip. Only the 27
+  events whose cutoff is before the video start get the training prior (checked on 30/11 on the
+  best runs: 9,668 predictions per seed, no NaN).
 - The gate is trained with the future branch available for almost every event; if test events
   stay without it, `--gate-dropout` (above) trains the history + present fallback as well.
 - Only one horizon (1 s after the cutoff, i.e. the action start) and one backbone (V-JEPA 2.1
