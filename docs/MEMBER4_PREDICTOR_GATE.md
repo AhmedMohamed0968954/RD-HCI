@@ -42,6 +42,13 @@ flowchart LR
    tokens gives no gain (-0.04), and switching history off changes nothing (+0.02), because the
    gate puts ≥ 0.98 of its weight on a single branch.
 
+4. **Gate-collapse fixes on the team split (hybrid-v3, 3 seeds, 29 November).** Without fixes the gate
+   puts 0.99 of its weight on the pre-trained history branch. With all three fixes the weights spread
+   (verb 0.39 / 0.25 / 0.36) and H+P+F with `factorized_pred` gives **5.23 ± 0.03 Action MT5R**, the best
+   full-validation row (Member 3's frozen memory: 5.13 ± 0.04), and **9.50 ± 0.17** after Member 2's PMI
+   calibration (9.32 ± 0.29). No gain on unseen participants. Details:
+   [MEMBER4_HYBRID_RESULTS.md](MEMBER4_HYBRID_RESULTS.md).
+
 ## The future branch
 
 `epic_starter/models/future_branch.py`, `FutureBranch(feat_dim, d, encoder)`:
