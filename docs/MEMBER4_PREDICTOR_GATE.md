@@ -1,30 +1,46 @@
 # Member 4: future prediction and the three-way gate
 
-Status for the 13 November mid-term. Solid boxes run in the team pipeline; dashed boxes are
-future work.
+Final status (3 December 2026). The paper numbers are on the team split `hybrid-v3` and are in
+[MEMBER4_HYBRID_RESULTS.md](MEMBER4_HYBRID_RESULTS.md). Numbers on the earlier `split_seed42` split
+(November) are kept below for the record only; they are **not comparable** with hybrid-v3.
 
 ```mermaid
 flowchart LR
     BANK["Bank clips every 1 s<br/>16 frames, 8 fps, 384 px<br/>(all before the cutoff)"] --> ENC1["Frozen V-JEPA 2.1 ViT-L<br/>encoder, 24 tokens x 1024<br/>(Member 2)"]
     CLIP["Exact STA clip<br/>ending at the cutoff<br/>(start - 1 s)"] --> ENC2["Frozen V-JEPA 2.1<br/>encoder"]
-    CLIP --> PRED["Frozen V-JEPA 2.1 predictor<br/>1 s ahead, teacher space<br/>(sta_pred_tokens.npy)"]
-    ENC1 --> MEM["AGA memory, S = 16<br/>(Member 3)<br/>h_v, h_n"]
+    CLIP --> PRED["Frozen V-JEPA 2.1 predictor<br/>1 s ahead, teacher space<br/>(Member 2's token files,<br/>train/val + hidden test)"]
+    ENC1 --> MEM["AGA memory, S = 16<br/>pre-trained, frozen<br/>(Member 3)"]
     ENC2 --> PROBE["Frozen factorized probe<br/>(Member 2)<br/>e_v, e_n + base logits"]
-    PRED --> FB["FutureBranch (Member 4)<br/>f_v, f_n"]
-    MEM --> GATE["ThreeWayGate per field<br/>(Member 4)<br/>softmax weights +<br/>availability mask"]
+    PRED --> FB["FutureBranch (Member 4)<br/>Member 2's frozen<br/>predictor-probe pathway"]
+    MEM --> GATE["ThreeWayGate per field<br/>(Member 4)<br/>+ dropout, entropy reward,<br/>uncertainty input"]
     PROBE --> GATE
     FB --> GATE
     GATE --> HEAD["Verb [97] / noun [300]<br/>correction + probe logits"]
-    HEAD --> OUT["STA verb / noun scores<br/>Action MT5R"]
-    OUT -.-> CAL["Calibration +<br/>submission (Member 1)"]:::later
-    PRED -.-> TEST["Predictor tokens for<br/>hidden-test events"]:::later
+    HEAD --> SUB["3-seed average + logit<br/>adjustment, Codabench zip<br/>(Members 1 and 2)"]
     COLD["Cutoff before the<br/>video start"] --> PRIOR["Training prior"]
-    classDef later stroke-dasharray: 5 5
+    PRIOR --> SUB
 ```
 
-## Results so far
+## Final results (hybrid-v3, 3 seeds)
 
-1. **Predictor feasibility (done, 6 November).** The frozen V-JEPA 2.1 ViT-L/384 predictor runs
+Full tables, gate weights and calibration: [MEMBER4_HYBRID_RESULTS.md](MEMBER4_HYBRID_RESULTS.md).
+
+- **The gate collapses** onto the branch with the lowest loss at the start. With Member 3's pre-trained
+  memory that is history: 0.98–0.99 of the weight, so H+P+F without fixes scores the same as the
+  frozen-memory baseline (5.12 ± 0.10 vs 5.13 ± 0.04 Action MT5R, full validation).
+- **With all three fixes** the weights spread (verb 0.39 / 0.25 / 0.36, history / present / future) and
+  H+P+F with `factorized_pred` scores 5.23 ± 0.03. The best epoch and configuration were chosen on this
+  same validation set, so gains of about 0.1 are **ties, not improvements**; there is no gain on unseen
+  participants.
+- **Submission.** The Codabench zip uses H+P+F with `factorized_pred_1664` and all three fixes, averaged
+  over the 3 seeds, with logit adjustment (tau 0.30 / 0.40): 6.63 ± 0.14 Action MT5R in Member 2's
+  out-of-fold check on all 9,466 validation events (Member 3's frozen memory with logit adjustment:
+  6.72 ± 0.11, a tie). PMI calibration is a verb–noun pair bonus that the 97 / 300-class vectors of the
+  submission cannot carry, so PMI numbers are analysis only.
+
+## Earlier results on split_seed42 (November, not comparable with hybrid-v3)
+
+1. **Predictor feasibility (6 November).** The frozen V-JEPA 2.1 ViT-L/384 predictor runs
    with the team's checkpoint and input format (16 frames, 8 fps, 384 px): checkpoint keys match,
    outputs are finite, our `anticipate` equals the official `AnticipativeWrapper` (max difference
    0.0), no decoded frame is after the cutoff, and predictions vary across events (mean
@@ -32,22 +48,13 @@ flowchart LR
    Caveat: the distilled student predicts the ViT-G teacher's features, so predicted tokens are
    not in the encoder's space and cannot be scored against encoder tokens directly.
 2. **Predictor tokens for all events (Member 2).** The extractor stores 24 predictor tokens per
-   STA event (`sta_pred_tokens.npy`, 67,217 events). Member 2's probe on these tokens scores
-   7.23 Action MT5R against 7.63 for the observed clip alone.
-3. **Future branch in the full model (this work).** The predictor tokens now feed the third input
-   of the three-way gate inside Member 3's STA memory model, and gate branches can be switched
-   off for ablations. Results (3 seeds, [MEMBER4_GATE_ABLATION.md](MEMBER4_GATE_ABLATION.md)):
-   with Member 2's frozen predictor pooling the future branch gives **8.20 ± 0.10 Action MT5R,
-   +0.20 ± 0.07 over history + present** (gain on every seed); the plain mean of the predictor
-   tokens gives no gain (-0.04), and switching history off changes nothing (+0.02), because the
-   gate puts ≥ 0.98 of its weight on a single branch.
-
-4. **Gate-collapse fixes on the team split (hybrid-v3, 3 seeds, 29 November).** Without fixes the gate
-   puts 0.99 of its weight on the pre-trained history branch. With all three fixes the weights spread
-   (verb 0.39 / 0.25 / 0.36) and H+P+F with `factorized_pred` gives **5.23 ± 0.03 Action MT5R**, the best
-   full-validation row (Member 3's frozen memory: 5.13 ± 0.04), and **9.50 ± 0.17** after Member 2's PMI
-   calibration (9.32 ± 0.29). No gain on unseen participants. Details:
-   [MEMBER4_HYBRID_RESULTS.md](MEMBER4_HYBRID_RESULTS.md).
+   STA event (`sta_pred_tokens.npy`, 67,217 events). On split_seed42, Member 2's probe on these
+   tokens scored 7.23 Action MT5R against 7.63 for the observed clip alone.
+3. **Future branch in the full model (11 November, split_seed42).** With Member 2's frozen predictor
+   pooling the future branch gave 8.20 ± 0.10 Action MT5R, +0.20 ± 0.07 over history + present; the
+   plain mean of the predictor tokens gave no gain (-0.04), and switching history off changed nothing
+   (+0.02), because the gate put ≥ 0.98 of its weight on a single branch
+   ([MEMBER4_GATE_ABLATION.md](MEMBER4_GATE_ABLATION.md)). This collapse led to the fixes below.
 
 ## The future branch
 
@@ -73,10 +80,10 @@ The future branch is **available** only for events whose exact STA clip was extr
 rule and leakage check as the present clip: `Anchors(..., tokens_file="sta_pred_tokens.npy")`) and
 whose token block is not all zeros. Elsewhere the gate gives it weight 0.
 
-## Gate ablation
+## Gate ablation (split_seed42, November)
 
-Every row is Member 3's best setting (decoupled memory, S = 16, Member 2's STA probe frozen as the
-present encoder, validation split `split_seed42`), with the three-way gate. Only the branches the
+Every row is Member 3's best setting at the time (decoupled memory, S = 16, Member 2's STA probe frozen
+as the present encoder, validation split `split_seed42`), with the three-way gate. Only the branches the
 gate may use change, three seeds each (42, 1, 2):
 
 | Row | `train_sta_memory.py` options | Question |
@@ -146,17 +153,19 @@ python scripts/member4_gate_summary.py --runs-dir "$EPIC_TEAM/results/sta_memory
 
 ## Limits and future work
 
-- **Hidden test.** Since 22/11 Member 2 also extracts the hidden-test events (separate `*_test*`
-  files); the future branch reads them. The present branch still reads only `sta_obs_tokens.npy`, so
-  on the hidden test it falls back to the last bank clip until the present anchors also read
-  `sta_obs_test_tokens.npy` (Member 3's predict-only mode); `factorized_pred_1664` takes its 7
-  observed tokens from that same present clip.
-- The gate is trained with the future branch available for almost every event; if test events
-  stay without it, `--gate-dropout` (above) trains the history + present fallback as well.
+- **Hidden test.** Member 2 extracts the 9,668 hidden-test events into separate files
+  (`test_events_index.csv`, `sta_obs_test_tokens.npy`, `sta_pred_test_tokens.npy`,
+  `sta_pred17_1664_test.npy`). `anchors_with_test` chains them to the training-event files, so on the
+  hidden test the present and future branches read the event's own clip, and the memory's probe steps
+  include the hidden-test STA clip. Checked on 30/11: all three inputs are found for 9,641 of the 9,668
+  events; the other 27 have their cutoff before the video start and get the training prior.
+- **Model selection.** The best epoch and the configuration were chosen on the same validation set we
+  report, so differences of about 0.1 Action MT5R are ties. There is no separate held-out set apart from
+  the hidden test.
 - Only one horizon (1 s after the cutoff, i.e. the action start) and one backbone (V-JEPA 2.1
   ViT-L/384, selected by the team) are tested. Several horizons, or a predictor in the encoder's
   own feature space, would allow a direct fidelity check, which this project does not do.
-- CPU runs on wICE; numbers are validation scores on our split, not test-server scores.
+- CPU runs on wICE; numbers are validation scores, not test-server scores.
 
 ## Code map
 
