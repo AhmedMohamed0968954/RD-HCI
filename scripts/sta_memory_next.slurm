@@ -27,7 +27,8 @@ SEED="${1:-42}"
 [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "seed must be an integer, got '$SEED'"; exit 1; }
 TASK="${SLURM_ARRAY_TASK_ID:-0}"
 source scripts/sta_memory_env.sh
-RESULTS="${STA_RESULTS:-$EPIC_TEAM/results/sta_memory}"
+SPLIT_NAME="$(basename "$EPIC_MANIFESTS")"   # legacy split_seed42 results stay in sta_memory/, others get their own folder
+RESULTS="${STA_RESULTS:-$EPIC_TEAM/results/sta_memory$([[ "$SPLIT_NAME" == split_seed42 ]] || echo "_$SPLIT_NAME")}"
 [[ -f "$EPIC_PROBE_CKPT" ]] || { echo "Missing $EPIC_PROBE_CKPT (Member 2's STA probe)"; exit 1; }
 [[ -f "$EPIC_PROBE_STEPS/meta.json" ]] || {
     echo "Missing $EPIC_PROBE_STEPS (run scripts/precompute_probe_steps.slurm first)"; exit 1; }
@@ -47,7 +48,7 @@ run() {   # run NAME [train_sta_memory.py arguments...]; same restart rules as s
     local name="$1"; shift
     local out="$RESULTS/$name"
     echo "=== run $name ($(date +%H:%M))"
-    if [[ -f "$out/metrics.json" ]] && grep -q '"best_val":' "$out/metrics.json"; then
+    if sta_run_done "$out" "$@"; then
         echo "already done: $out"; return 0
     fi
     if [[ -d "$out" && -n "$(find "$out" -type f -mmin -20 -print -quit)" ]]; then

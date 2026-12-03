@@ -497,3 +497,59 @@ def test_cached_present_equals_frozen_probe_and_reads_test_clips(toy, tmp_path):
         with pytest.raises(SystemExit):              # cached needs probe steps; probe needs the tokens
             train.parse_args(["--train-csv", "x.csv", "--out-dir", "o"] + bad +
                              ([] if bad[1] == "cached" else ["--step-features", str(steps)]))
+
+
+# --- split guards and small fixes (team review, 3 December) ---------------------------------------
+
+def test_probe_trained_on_another_split_is_refused(tmp_path):
+    tsm = script("train_sta_memory")
+    probe = tmp_path / "member2_probe_full" / "STA_factorized" / "best.pt"
+    probe.parent.mkdir(parents=True)
+    probe.write_bytes(b"x")
+    (probe.parent / "config.json").write_text(json.dumps({"manifest_dir": "/team/manifests/split_seed42/"}))
+    assert tsm.probe_split(probe) == "split_seed42"
+    assert tsm.probe_split(tmp_path / "nowhere" / "best.pt") is None
+    a = tsm.parse_args(["--manifest-dir", "manifests/hybrid-v3", "--present-encoder", "probe",
+                        "--present-init", str(probe), "--out-dir", str(tmp_path / "run")])
+    with pytest.raises(ValueError, match="split_seed42"):
+        tsm.check_probe_splits(a, None)
+    # the probe-steps folder records its probe: the same check applies
+    b = tsm.parse_args(["--manifest-dir", "manifests/hybrid-v3", "--out-dir", str(tmp_path / "run")])
+    with pytest.raises(ValueError, match="--step-features probe"):
+        tsm.check_probe_splits(b, {"probe_checkpoint": {"path": str(probe)}})
+    a.allow_split_mismatch = True
+    tsm.check_probe_splits(a, None)                    # explicit override: warning only
+    (probe.parent / "config.json").write_text(json.dumps({"manifest_dir": "manifests/hybrid-v3"}))
+    a.allow_split_mismatch = False
+    tsm.check_probe_splits(a, None)                    # same split: accepted
+
+
+def test_unseen_participants_must_not_train(tmp_path):
+    tsm = script("train_sta_memory")
+    ev = Event("P08_01_0", "P08", "P08_01", 5.0, 6.0, 4.0, 1, 1)
+    (tmp_path / "summary.json").write_text(json.dumps({"unseen_participants": ["P08", "P11"]}))
+    with pytest.raises(ValueError, match="P08"):
+        tsm.check_unseen_participants([ev], tmp_path)
+    tsm.check_unseen_participants([Event("P01_01_0", "P01", "P01_01", 5.0, 6.0, 4.0, 1, 1)], tmp_path)
+    tsm.check_unseen_participants([ev], tmp_path / "no_summary_here")
+    # the team split itself passes
+    d = ROOT / "manifests" / "hybrid-v3"
+    if (d / "summary.json").is_file():
+        tsm.check_unseen_participants(tsm.manifest_events(d / "train_sta.jsonl"), d)
+
+
+def test_anchors_with_test_pooled_reads_the_hidden_test_clips(tmp_path):
+    from epic_starter.memory.bank import AnchorsChain, anchors_with_test
+    root = tmp_path / "feat"
+    root.mkdir()
+    np.save(root / "sta_obs_tokens.npy", np.arange(2 * 3 * 4, dtype=np.float16).reshape(2, 3, 4))
+    np.save(root / "sta_obs_test_tokens.npy", np.ones((1, 3, 4), dtype=np.float16))
+    head = "narration_id,row,sta_clip_end_s\n"
+    (root / "events_index.csv").write_text(head + "a,0,4.0\nb,1,9.0\n")
+    (root / "test_events_index.csv").write_text(head + "t,0,7.0\n")
+    anchors = anchors_with_test(root, "sta_obs_tokens.npy", pooled=True, cache_dir=tmp_path / "cache")
+    assert isinstance(anchors, AnchorsChain)
+    t = anchors.for_event(Event("t", "P99", "P99_01", 8.0, 9.0, 7.0))
+    a = anchors.for_event(Event("a", "P01", "P01_01", 5.0, 6.0, 4.0, 1, 1))
+    assert t is not None and torch.allclose(t.float().reshape(-1), torch.ones(4))
+    assert torch.allclose(a.float().reshape(-1), torch.tensor([4.0, 5.0, 6.0, 7.0]))   # token mean of row 0

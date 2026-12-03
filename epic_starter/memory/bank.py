@@ -277,14 +277,17 @@ class AnchorsChain:
         return None if i is None else self.parts[i].for_event(event)
 
 
-def anchors_with_test(root: str | Path, tokens_file: str):
+def anchors_with_test(root: str | Path, tokens_file: str, pooled: bool = False,
+                      cache_dir: str | Path | None = None):
     """Anchors for tokens_file, chained with its hidden-test counterpart (test_events_index.csv +
-    test_tokens_file(tokens_file)) when both exist in root; else the training-events Anchors alone."""
+    test_tokens_file(tokens_file)) when both exist in root; else the training-events Anchors alone.
+    pooled / cache_dir as in Anchors (token mean per clip, for the mean present encoder)."""
     root = Path(root)
-    main = Anchors(root, tokens_file=tokens_file)
+    main = Anchors(root, pooled=pooled, cache_dir=cache_dir, tokens_file=tokens_file)
     test_file = test_tokens_file(tokens_file)
     if (root / "test_events_index.csv").is_file() and (root / test_file).is_file():
-        return AnchorsChain(main, Anchors(root, tokens_file=test_file, index_file="test_events_index.csv"))
+        return AnchorsChain(main, Anchors(root, pooled=pooled, cache_dir=cache_dir, tokens_file=test_file,
+                                          index_file="test_events_index.csv"))
     return main
 
 

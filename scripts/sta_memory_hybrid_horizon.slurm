@@ -15,8 +15,7 @@
 #   1  S = 8    decoupled_S8_seed<s>_psteps_{memonly,warm_frozenmem}
 #   2  S = 30   decoupled_S30_seed<s>_psteps_{memonly,warm_frozenmem}
 # S = 16 is the existing row. Needs the probe steps written by sta_memory_hybrid.slurm (step 0) for the
-# same seed; it does not recompute them. Paths match sta_memory_hybrid.slurm, NOT the split_seed42
-# defaults of sta_memory_env.sh (a split_seed42 probe on hybrid-v3 val would inflate the scores).
+# same seed; it does not recompute them. Paths match sta_memory_hybrid.slurm (seed-matched probe steps).
 #   for s in 42 1 2; do sbatch -A "$EPIC_ACCOUNT" -o "$EPIC_PROJECT/logs/sta-horizon-%A_%a.out" scripts/sta_memory_hybrid_horizon.slurm $s; done
 # Then: python scripts/sta_memory_summary.py --runs-dir "$EPIC_TEAM/results/sta_memory_hybrid-v3" (compute node).
 set -euo pipefail
@@ -44,7 +43,7 @@ run() {   # same restart rules as sta_memory_hybrid.slurm
     local name="$1"; shift
     local out="$RESULTS/$name"
     echo "=== run $name ($(date +%H:%M))"
-    if [[ -f "$out/metrics.json" ]] && grep -q '"best_val":' "$out/metrics.json"; then
+    if sta_run_done "$out" "$@"; then
         echo "already done: $out"; return 0
     fi
     if [[ -d "$out" && -n "$(find "$out" -type f -mmin -20 -print -quit)" ]]; then

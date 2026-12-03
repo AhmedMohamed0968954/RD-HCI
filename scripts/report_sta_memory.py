@@ -106,15 +106,17 @@ def scores(res, breakdown):
 
 
 def baselines(rows):
-    """One 'probe alone' row per present-clip setting (exact STA clip / bank fallback), taken from the
-    pre-training evaluation of runs initialised from Member 2's probe (identical for all of them)."""
+    """'Probe alone' rows, one per present-clip setting (exact STA clip / bank fallback) and seed, from
+    the pre-training evaluation of runs initialised from Member 2's probe. With seed-matched probes
+    (hybrid-v3: probe seed s for memory seed s) each seed has its own probe, so every seed is kept."""
     found = {}
     for r in rows:
-        if "init" in r and r["anchor"] not in found:
-            found[r["anchor"]] = {"run": r["run"] + "@init", "mode": "none", "present": "probe alone",
-                                  "fusion": "–", "steps": 0, "seed": r["seed"], "anchor": r["anchor"],
-                                  "best_epoch": None, **r["init"]}
-    return [found[k] for k in sorted(found, reverse=True)]
+        key = (r["anchor"], r["seed"])
+        if "init" in r and key not in found:
+            found[key] = {"run": r["run"] + "@init", "mode": "none", "present": "probe alone",
+                          "fusion": "–", "steps": 0, "seed": r["seed"], "anchor": r["anchor"],
+                          "best_epoch": None, **r["init"]}
+    return [found[k] for k in sorted(found, key=lambda k: (str(k[0]), str(k[1])), reverse=True)]
 
 
 def prefer_official(row, key):
