@@ -1,5 +1,8 @@
 # Member 4: gate ablation results
 
+> **Earlier split.** These are November results on `split_seed42`. They are not comparable with the
+> final hybrid-v3 numbers in [MEMBER4_HYBRID_RESULTS.md](MEMBER4_HYBRID_RESULTS.md).
+
 Runs finished on 11 November 2026 (wICE CPU, 13-18 min each). Setup and commands:
 [MEMBER4_PREDICTOR_GATE.md](MEMBER4_PREDICTOR_GATE.md#gate-ablation). Table from
 `scripts/member4_gate_summary.py`; raw numbers in `$EPIC_TEAM/results/member4/gate_ablation.{md,json}`.
