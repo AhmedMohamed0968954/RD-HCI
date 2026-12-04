@@ -95,8 +95,31 @@ def evaluate(verb_scores, noun_scores, verb_labels, noun_labels,
         result[name] = part
     return result
 
+ACTION_OUTPUT_SIZE = 100
+
+def validate_action_output(event_id, scores):
+    """Codabench's optional per-event action scores: exactly 100 finite '<verb>,<noun>' entries."""
+    if not isinstance(scores, dict) or len(scores) != ACTION_OUTPUT_SIZE:
+        raise ValueError(f"{event_id}: action_output must hold exactly {ACTION_OUTPUT_SIZE} entries")
+    clean = {}
+    for key, value in scores.items():
+        parts = key.split(",") if isinstance(key, str) else []
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            raise ValueError(f"{event_id}: action_output key {key!r} is not '<verb_class>,<noun_class>'")
+        verb, noun = int(parts[0]), int(parts[1])
+        if verb >= 97 or noun >= 300:
+            raise ValueError(f"{event_id}: action_output key {key!r} outside the class range")
+        value = float(value)
+        if not np.isfinite(value):
+            raise ValueError(f"{event_id}: action_output scores must be finite")
+        clean[f"{verb},{noun}"] = value
+    if len(clean) != ACTION_OUTPUT_SIZE:
+        raise ValueError(f"{event_id}: action_output has duplicate (verb, noun) keys")
+    return clean
+
 def validate_predictions(predictions, expected_ids):
-    """Check exact event coverage, class dimensions, and finite scores before packaging."""
+    """Check exact event coverage, class dimensions, and finite scores before packaging.
+    ``action_output`` (optional) must then be present for every event of the file."""
     expected_ids = list(expected_ids)
     if len(set(expected_ids)) != len(expected_ids):
         raise ValueError("Expected event IDs are not unique")
@@ -114,7 +137,12 @@ def validate_predictions(predictions, expected_ids):
             if not np.isfinite(converted).all():
                 raise ValueError("Values overflow float32")
             row[key] = converted
+        if "action_output" in item:
+            row["action_output"] = validate_action_output(event_id, item["action_output"])
         found[event_id] = row
+    with_actions = sum("action_output" in row for row in found.values())
+    if with_actions not in (0, len(found)):
+        raise ValueError(f"action_output given for {with_actions} of {len(found)} events: all or none")
     if set(found) != set(expected_ids):
         raise ValueError(f"Prediction ID mismatch: missing={len(set(expected_ids)-set(found))}, "
                          f"unexpected={len(set(found)-set(expected_ids))}")
@@ -133,7 +161,9 @@ def save_submission(ar_predictions, sta_predictions, expected_ids, out_dir):
     for filename, rows in zip(filenames, checked):
         saved = [{"narration_id": row["narration_id"],
                   "verb_output": torch.from_numpy(row["verb_output"].copy()),
-                  "noun_output": torch.from_numpy(row["noun_output"].copy())} for row in rows]
+                  "noun_output": torch.from_numpy(row["noun_output"].copy()),
+                  **({"action_output": row["action_output"]} if "action_output" in row else {})}
+                 for row in rows]
         torch.save(saved, out / filename)
     with zipfile.ZipFile(out / "submission.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for filename in filenames:

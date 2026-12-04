@@ -120,3 +120,94 @@ def cold_start_logits(prior, log_pi_v, log_pi_n, tau_v=0.0, tau_n=0.0):
     v = np.log(np.asarray(prior["verb_output"])) - tau_v * np.asarray(log_pi_v)
     n = np.log(np.asarray(prior["noun_output"])) - tau_n * np.asarray(log_pi_n)
     return v.astype(np.float32), n.astype(np.float32)
+
+
+# --- Pairwise action calibration (submitted through the optional ``action_output`` field) ---------
+# Codabench scores actions from p_v * p_n unless each event also carries exactly 100
+# ``'<verb>,<noun>': score`` entries in ``action_output``; then those scores rank the actions.
+# This lets a verb-noun pair term reach the leaderboard:
+#     s(v, n) = log p_v(z_v - tau_v log pi_v) + log p_n(z_n - tau_n log pi_n) + gamma * PMI(v, n)
+# with PMI estimated from TRAINING co-occurrences only. gamma = 0 gives the plain product ranking.
+
+NUM_ACTION_SCORES = 100
+
+
+def pair_pmi(train_verbs, train_nouns, alpha=0.05):
+    """Smoothed pointwise mutual information log P(v,n) / (P(v) P(n)) from training pairs, [97, 300].
+
+    alpha is added to every (verb, noun) count, so pairs never seen in training get a finite,
+    negative PMI instead of -inf (same estimator as Member 2's calibration study)."""
+    v = np.asarray(train_verbs, dtype=np.int64)
+    n = np.asarray(train_nouns, dtype=np.int64)
+    if v.shape != n.shape or v.ndim != 1 or len(v) == 0:
+        raise ValueError("Expected two aligned, non-empty label lists")
+    if v.min() < 0 or v.max() >= NUM_VERBS or n.min() < 0 or n.max() >= NUM_NOUNS:
+        raise ValueError("Label outside class range")
+    if alpha <= 0:
+        raise ValueError("alpha must be positive")
+    counts = np.zeros((NUM_VERBS, NUM_NOUNS), dtype=np.float64)
+    np.add.at(counts, (v, n), 1.0)
+    p_vn = (counts + alpha) / (counts.sum() + alpha * counts.size)
+    return np.log(p_vn / (p_vn.sum(axis=1, keepdims=True) * p_vn.sum(axis=0, keepdims=True)))
+
+
+def _log_softmax(z):
+    z = np.asarray(z, dtype=np.float64)
+    z = z - z.max(axis=1, keepdims=True)
+    return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+
+def action_scores(verb_logits, noun_logits, pair_bonus=None, top=NUM_ACTION_SCORES, k=30):
+    """Best ``top`` (verb, noun) pairs per event under log p_v + log p_n + pair_bonus[v, n].
+
+    Candidates are the top-k verbs x top-k nouns of each event (k * k >= top). Without a pair
+    bonus this is exact for the top ``k`` pairs; with a bonus a pair outside the candidate grid is
+    never chosen, the same approximation as Member 2's study (k = 20). Returns joint IDs
+    (verb * 300 + noun) and scores, both [N, top], sorted by score (ties: lower ID first)."""
+    lv, ln = _log_softmax(verb_logits), _log_softmax(noun_logits)
+    if lv.shape[1] != NUM_VERBS or ln.shape[1] != NUM_NOUNS or len(lv) != len(ln):
+        raise ValueError("Expected aligned [N, 97] verb and [N, 300] noun scores")
+    if k * k < top or k > NUM_VERBS:
+        raise ValueError("Need top <= k * k and k <= 97")
+    n = len(lv)
+    cv = np.argsort(-lv, axis=1, kind="stable")[:, :k]
+    cn = np.argsort(-ln, axis=1, kind="stable")[:, :k]
+    rows = np.arange(n)[:, None]
+    score = lv[rows, cv][:, :, None] + ln[rows, cn][:, None, :]
+    if pair_bonus is not None:
+        score = score + np.asarray(pair_bonus, dtype=np.float64)[cv[:, :, None], cn[:, None, :]]
+    score = score.reshape(n, -1)
+    ids = (cv[:, :, None] * NUM_NOUNS + cn[:, None, :]).reshape(n, -1)
+    order = np.lexsort((ids, -score), axis=1)[:, :top]
+    return np.take_along_axis(ids, order, axis=1), np.take_along_axis(score, order, axis=1)
+
+
+def calibrate_sta(verb_logits, noun_logits, cold, log_pi_v, log_pi_n, pmi=None,
+                  tau_v=0.0, tau_n=0.0, gamma=0.0, top=NUM_ACTION_SCORES):
+    """The STA calibration that is both tuned on validation and submitted, in one place.
+
+    Logit adjustment on the verb / noun scores and the PMI pair term on the action scores, for
+    every event except the cold-start ones (no video before the cutoff: their training prior is
+    kept as it is, ranked by the plain product). Returns adjusted verb / noun scores and the
+    action IDs / scores (``top`` per event)."""
+    zv = np.array(verb_logits, dtype=np.float64)
+    zn = np.array(noun_logits, dtype=np.float64)
+    cold = np.asarray(cold, dtype=bool)
+    if cold.shape != (len(zv),):
+        raise ValueError("cold must have one entry per event")
+    warm = ~cold
+    zv[warm] = adjust(zv[warm], log_pi_v, tau_v)
+    zn[warm] = adjust(zn[warm], log_pi_n, tau_n)
+    ids = np.zeros((len(zv), top), dtype=np.int64)
+    scores = np.zeros((len(zv), top), dtype=np.float64)
+    bonus = None if (pmi is None or gamma == 0) else gamma * np.asarray(pmi, dtype=np.float64)
+    for rows, b in ((warm, bonus), (cold, None)):
+        if rows.any():
+            ids[rows], scores[rows] = action_scores(zv[rows], zn[rows], b, top=top)
+    return zv, zn, ids, scores
+
+
+def action_output_dicts(ids, scores):
+    """Codabench ``action_output`` entries: one {'<verb>,<noun>': score} dict per event."""
+    return [{f"{a // NUM_NOUNS},{a % NUM_NOUNS}": float(s) for a, s in zip(row_ids, row_scores)}
+            for row_ids, row_scores in zip(np.asarray(ids), np.asarray(scores))]

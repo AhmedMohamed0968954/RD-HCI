@@ -49,8 +49,9 @@ parameters tuned on `val_tune`, scores on `val_test` (mean ± sd over seeds 42 /
 `$EPIC_TEAM/results/member4/pmi_calibration_3seed.txt`). The script uses the same MT5R code as Member 1's
 evaluator (`scores_for`). Scores are higher than in the table above only because `val_test` is half of
 validation and fewer of its classes have no training example (about 19% vs 27%), so compare them only
-within this table. **PMI cannot be submitted:** it is a bonus per verb–noun pair, and the submission only
-holds the 97 verb and 300 noun scores. The submission uses logit adjustment (below); PMI is analysis only.
+within this table. PMI is a bonus per verb–noun pair; it reaches the leaderboard through Codabench's
+optional `action_output` field (100 action scores per event), see *STA action scores with PMI* in
+docs/MEMORY_INTERFACE.md.
 
 | Model | Raw | + Smoothed PMI | PMI seen | PMI unseen | PMI tail |
 |---|---|---|---|---|---|
