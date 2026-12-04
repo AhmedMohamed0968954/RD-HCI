@@ -31,15 +31,19 @@
 #   for s in 42 1 2; do sbatch --dependency=afterok:${J%%;*} -A "$EPIC_ACCOUNT" \
 #     -o "$EPIC_PROJECT/logs/sta-pretrain-%j.out" scripts/sta_memory_pretrain.slurm $s probe; done
 # Then: python scripts/member4_gate_summary.py --runs-dir "$EPIC_TEAM/results/sta_memory" --out ...
-# Other split: sbatch --export=ALL,EPIC_MANIFESTS=<dir>,STA_RESULTS=<new results dir> ... (on wICE,
-# variables set in front of sbatch are not passed on; --export=ALL,... is).
+# Split: the defaults of sta_memory_env.sh (hybrid-v3 + Member 2's hybrid probe and its probe steps).
+# Another split: sbatch --export=ALL,EPIC_MANIFESTS=<dir>,EPIC_PROBE_CKPT=<probe of that split>,
+# EPIC_PROBE_STEPS=<its probe steps> ... (all three together; results go to sta_memory_<split>; on wICE,
+# variables set in front of sbatch are not passed on, --export=ALL,... is). A probe of another split is
+# refused by train_sta_memory.py.
 set -euo pipefail
 SEED="${1:-42}"
 STEPS="${2:-mean}"
 [[ "$SEED" =~ ^[0-9]+$ ]] || { echo "seed must be an integer, got '$SEED'"; exit 1; }
 [[ "$STEPS" == mean || "$STEPS" == probe ]] || { echo "second argument must be mean or probe, got '$STEPS'"; exit 1; }
 source scripts/sta_memory_env.sh
-RESULTS="${STA_RESULTS:-$EPIC_TEAM/results/sta_memory}"
+SPLIT_NAME="$(basename "$EPIC_MANIFESTS")"   # legacy split_seed42 results stay in sta_memory/, others get their own folder
+RESULTS="${STA_RESULTS:-$EPIC_TEAM/results/sta_memory$([[ "$SPLIT_NAME" == split_seed42 ]] || echo "_$SPLIT_NAME")}"
 FUTURE_CKPT="${EPIC_FUTURE_CKPT:-$EPIC_TEAM/results/member2_probe_full/STA_factorized_pred/best.pt}"
 BASE="decoupled_S16_seed${SEED}"
 if [[ ! -f "$EPIC_PROBE_CKPT" ]]; then echo "Missing $EPIC_PROBE_CKPT (Member 2's STA probe)"; exit 1; fi
@@ -55,7 +59,7 @@ run() {   # run NAME [train_sta_memory.py arguments...]; same restart rules as s
     local name="$1"; shift
     local out="$RESULTS/$name"
     echo "=== run $name ($(date +%H:%M))"
-    if [[ -f "$out/metrics.json" ]] && grep -q '"best_val":' "$out/metrics.json"; then
+    if sta_run_done "$out" "$@"; then
         echo "already done: $out"; return 0
     fi
     if [[ -d "$out" && -n "$(find "$out" -type f -mmin -20 -print -quit)" ]]; then

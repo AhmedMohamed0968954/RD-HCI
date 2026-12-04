@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -47,7 +48,7 @@ from torch.utils.data import DataLoader
 from epic_starter.data.events import Event, load_events
 from epic_starter.data.manifests import grouped_split, read_manifest, training_priors
 from epic_starter.epic_metrics import evaluate, validate_predictions
-from epic_starter.memory import Anchors, AuxLabeler, FeatureBank, HistoryDataset, make_mock_bank
+from epic_starter.memory import AuxLabeler, FeatureBank, HistoryDataset, make_mock_bank
 from epic_starter.models.aga import N_NOUN, N_VERB, AGAMemoryModel, GatedAGAModel, aga_loss
 from epic_starter.models.future_branch import ENCODERS as FUTURE_ENCODERS     # Member 4
 from epic_starter.models.future_branch import PROBE_TOKENS_FILE, probe_mode_of  # Member 4
@@ -70,6 +71,8 @@ def parse_args(argv=None):
     src.add_argument("--no-pool", action="store_true", help="keep all T tokens (token-level probe)")
     src.add_argument("--no-anchor", action="store_true", help="ignore sta_obs_tokens.npy (ablation)")
     src.add_argument("--limit-videos", type=int, help="smoke tests: keep only the first N videos per split")
+    src.add_argument("--allow-split-mismatch", action="store_true",
+                     help="run even if a probe checkpoint was trained on another split than --manifest-dir")
     m = p.add_argument_group("model")
     m.add_argument("--mode", choices=["single", "decoupled"], default="decoupled")
     m.add_argument("--steps", type=int, default=16, help="history length S (one step per --stride s)")
@@ -225,7 +228,52 @@ def load_splits(a):
         train, val, test = cut(train), cut(val), cut(test)
     if {e.video_id for e in train} & {e.video_id for e in val}:
         raise ValueError("Train and validation share videos: split leakage")
+    check_unseen_participants(train, a.manifest_dir)
     return train, val, test
+
+
+def check_unseen_participants(train, manifest_dir):
+    """The split's unseen participants (summary.json of Member 1's hybrid splits) must not train."""
+    path = Path(manifest_dir) / "summary.json" if manifest_dir else None
+    if path is None or not path.is_file():
+        return
+    unseen = set(json.loads(path.read_text()).get("unseen_participants") or [])
+    leaked = unseen & {e.participant_id for e in train}
+    if leaked:
+        raise ValueError(f"Unseen participants {sorted(leaked)} of {path} appear in the training events")
+
+
+def probe_split(ckpt) -> str | None:
+    """Name of the split (manifest folder) a train_probe.py checkpoint was trained on, read from the
+    config.json next to it; None when unknown (older or non-probe checkpoints)."""
+    if not ckpt:
+        return None
+    cfg = Path(ckpt).parent / "config.json"
+    try:
+        return Path(json.loads(cfg.read_text())["manifest_dir"].rstrip("/")).name
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def check_probe_splits(a, step_info):
+    """Refuse a probe trained on another split than --manifest-dir: e.g. a split_seed42 probe has seen
+    most videos of hybrid-v3's unseen participants, which would inflate the validation scores."""
+    if not a.manifest_dir:
+        return
+    split = Path(str(a.manifest_dir).rstrip("/")).name
+    probes = {"--present-init": a.present_init, "--future-init": a.future_init,
+              "--step-features probe": ((step_info or {}).get("probe_checkpoint") or {}).get("path")}
+    for flag, ckpt in probes.items():
+        other = probe_split(ckpt)
+        if other is None:
+            if ckpt:
+                print(f"NOTE: split of {flag} {ckpt} unknown (no config.json next to it); not checked", flush=True)
+        elif other != split:
+            msg = (f"{flag} {ckpt} was trained on split '{other}', this run uses '{split}' "
+                   f"({a.manifest_dir}): validation would be contaminated")
+            if not a.allow_split_mismatch:
+                raise ValueError(msg + "; pass --allow-split-mismatch only if this is intended")
+            print("WARNING: " + msg, flush=True)
 
 
 def class_weights(events, kind):
@@ -398,6 +446,7 @@ def main(argv=None):
         # exact STA clips of the training events + the hidden-test events (separate files) when present
         step_anchors = None if a.no_anchor else anchors_with_test(a.step_features, "sta_obs_tokens.npy")
         pooled = False                  # the token bank is then only read for the present clip
+    check_probe_splits(a, step_info)
     if a.step_features and not a.features_dir:
         # cached present / memory only: the probe-steps folder is the only feature folder needed
         bank, anchors, step_bank, step_anchors = step_bank, step_anchors, None, None
@@ -407,8 +456,8 @@ def main(argv=None):
         anchors = None
         if not a.no_anchor and probe:   # + hidden-test STA clips (Member 2's separate files)
             anchors = anchors_with_test(a.features_dir, "sta_obs_tokens.npy")
-        elif not a.no_anchor and step_bank is None:
-            anchors = Anchors(a.features_dir, pooled=pooled, cache_dir=a.pool_cache)
+        elif not a.no_anchor and step_bank is None:   # mean present: exact clip, hidden test included
+            anchors = anchors_with_test(a.features_dir, "sta_obs_tokens.npy", pooled=pooled, cache_dir=a.pool_cache)
     else:
         print("WARNING: no --features-dir, using random MOCK features (pipeline test only)")
         bank, anchors = make_mock_bank(train + val + test, tokens=24, dim=64, encode_time=False), None
@@ -480,7 +529,9 @@ def main(argv=None):
     memory_init = None
     if a.memory_init:                   # stage 2 of memory pre-training
         epoch_m, score_m, source = model.load_memory(a.memory_init)
-        memory_init = {"path": a.memory_init, "epoch": epoch_m, "val_action_mt5r": score_m,
+        from epic_starter.memory.probe_steps import file_id
+        memory_init = {"path": a.memory_init, "file": file_id(a.memory_init), "epoch": epoch_m,
+                       "val_action_mt5r": score_m,
                        "source_present_encoder": source, "frozen": a.freeze_memory,
                        "parameters": sum(p.numel() for part in model.memory_parts().values()
                                          for p in part.parameters())}
@@ -554,6 +605,9 @@ def main(argv=None):
         res = evaluate(p["verb_logits"], p["noun_logits"], p["verb_label"], p["noun_label"],
                        task="STA", subsets=masks)
         score = res["all"]["primary_score"]
+        if not math.isfinite(score):
+            raise FloatingPointError(f"epoch {epoch}: val action MT5R is {score} (non-finite loss or logits?); "
+                                     f"stopping before best.pt is overwritten or left unwritten")
         row = {"epoch": epoch, "train_loss": float(np.mean(losses)), "seconds": round(time.time() - t0, 1),
                "lr": sched.get_last_lr()[0], "val": res}
         history.append(row)

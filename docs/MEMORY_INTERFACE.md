@@ -3,13 +3,18 @@
 The STA model is **Member 2's factorized probe on the present clip + an AGA memory over the
 last S seconds**. The probe (initialised from Member 2's STA checkpoint) gives the base
 prediction; the memory retrieves relevant past seconds and adds a correction, so every result
-is directly "probe alone" vs "probe + memory".
+is directly "probe alone" vs "probe + memory". In the final model (docs/MEMBER4_HYBRID_RESULTS.md)
+this memory is the history branch of Member 4's three-way gate.
+
+**Final numbers on the team split: [Results on hybrid-v3](#results-on-the-team-split-hybrid-v3).**
+Results marked split_seed42 come from the earlier random video split and are not comparable.
 
 ## Inputs this module reads
 
 **Events** — `epic_starter.data.events.Event` (narration_id, participant_id, video_id,
 start, stop, sta_cutoff = start − 1, verb, noun), from the shared manifests
-(`$EPIC_TEAM/manifests/split_seed42`, the same split Member 2's probe used) or a CSV.
+(`$EPIC_TEAM/manifests/hybrid-v3`, Member 1's team split, or the repository copy in `manifests/`)
+or a CSV.
 
 **Features (Member 2)** — `$EPIC_TEAM/features/vjepa21_vitl384_f16/` (V-JEPA 2.1 ViT-L/384,
 24 tokens × 1024 per clip, bank stride 1 s):
@@ -25,7 +30,12 @@ Checks on read: an STA clip ending after the cutoff raises an error; a legacy am
 (undecodable) or a repeated end time (video end) are skipped and counted; events with
 `sta_use_prior = True` never use their zero block.
 
-**Probe checkpoint (Member 2)** — `$EPIC_TEAM/results/member2_probe_full/STA_factorized/best.pt`.
+**Probe checkpoint (Member 2)** — `$EPIC_TEAM/results/member2_probe_hybrid/STA_factorized_seed<s>/best.pt`
+(one per seed; memory seed s uses probe seed s). The probe, its probe steps and the manifests must
+come from the same split: `train_sta_memory.py` reads the split from the `config.json` next to each
+probe checkpoint (`--present-init`, `--future-init`, the probe of `--step-features`) and refuses a
+mismatch (a split_seed42 probe has seen most videos of hybrid-v3's unseen participants). It also
+refuses training events from the split's unseen participants (`summary.json`).
 
 ## What the loader guarantees (`epic_starter/memory/history.py`)
 
@@ -58,9 +68,9 @@ Checks on read: an STA clip ending after the cutoff raises an error; a legacy am
 - With the probe, output = probe logits + memory correction (zero-initialised): with
   `--present-init` the model starts exactly at Member 2's probe score. Every run is scored once
   before training (`init` in `metrics.json`); for these runs that is the probe alone in this
-  same pipeline, and the report prints it as the baseline row. The Slurm jobs also **freeze**
-  the probe (`--freeze-present`). Decoupled S = 16 on the full data (val action MT5R; probe
-  alone 7.63):
+  same pipeline, and the report prints it as the baseline row (one per seed). The Slurm jobs also
+  **freeze** the probe (`--freeze-present`). Decoupled S = 16, split_seed42 (val action MT5R;
+  probe alone 7.63):
 
   | probe | best | epochs after the best | early stop |
   |---|---|---|---|
@@ -76,22 +86,24 @@ Checks on read: an STA clip ending after the cutoff raises an error; a legacy am
 
 ## Member 1 integration (works before and after `member1-split-eval` is merged)
 
-- **Split:** any manifest folder in the `prepare` / `prepare-hybrid` JSONL format. Today the
-  default is `$EPIC_TEAM/manifests/split_seed42` (the split Member 2's probe used); when the team
-  adopts the hybrid split, set `EPIC_MANIFESTS` to that folder (e.g. `.../manifests/hybrid-v1`).
+- **Split:** any manifest folder in the `prepare` / `prepare-hybrid` JSONL format. The default
+  (`scripts/sta_memory_env.sh`) is the team split `hybrid-v3` with Member 2's hybrid probe; for the
+  legacy split_seed42 runs set `EPIC_MANIFESTS`, `EPIC_PROBE_CKPT` and `EPIC_PROBE_STEPS` together
+  (see the header of `sta_memory_env.sh`).
 - **Cold start:** events without frames get Member 1's `cold_start_prior.json` when the split
   folder has it (training actions in the first 5 s), else the training class prior. They are
   flagged `use_prior` in `val_outputs.npz` / `test_outputs.npz`, so Member 1 can recalibrate them.
 - **Official numbers:** at the end of each run, `epic_metrics.evaluate_breakdown` (overall / seen /
   unseen / tail, tail classes from `tail_classes.json`) is printed and saved as
   `best_val_breakdown` in `metrics.json`; the report's Unseen / Tail columns use it. Per-epoch
-  model selection uses Overall Action MT5R (same as Member 2).
+  model selection uses Overall Action MT5R (same as Member 2), on the same validation set that is
+  reported (see the caveats below the results).
 - **Leakage cross-check:** a test checks that this loader and Member 1's `leakage.history_rows`
   pick exactly the same bank clips (skipped until Member 1's branch is merged).
 
 ## Run (CPU, the data environment from `check_data.slurm`; no GPU needed)
 
-Paths default to the team folders (`scripts/sta_memory_env.sh`); nothing to set up. Submit
+Set `EPIC_TEAM` (the shared team folder) once in `~/.bashrc`; the other paths default to folders inside it (`scripts/sta_memory_env.sh`). Submit
 from the repository root:
 
 ```bash
@@ -138,7 +150,8 @@ the gate weights for history. Pre-trained runs get their own rows in both report
 
 First results (split_seed42, 3 seeds): AGA gate 8.09 → **8.28 ± 0.11** with the pre-trained memory
 (8.27 frozen), history share of the gate 0.09 → ~0.5; three-way H+P 8.00 → 8.18 (noun gate then
-selects the history, 0.99). Details: project doc `member3_sta_memory_results.md`.
+selects the history, 0.99). On the team split the same effect holds (history 0.18 / 0.30 from
+scratch → 0.47 / 0.64 pre-trained), see the results below.
 
 ### Probe outputs as memory steps (`--step-features`)
 
@@ -165,10 +178,10 @@ memory from scratch on probe steps, which separates the effect of the steps from
 the probe was trained on the training events, so its predictions (keys) are more confident on training
 clips than on validation clips; the present branch has the same property.
 
-Results (3 seeds): memory only 4.28 → 7.46 with probe steps; best row **probe steps, pre-trained,
-frozen: 8.42 ± 0.02** (fine-tuned 8.37 ± 0.23 overfits; from scratch 8.18).
+Results (split_seed42, 3 seeds): memory only 4.28 → 7.46 with probe steps; best row **probe steps,
+pre-trained, frozen: 8.42 ± 0.02** (fine-tuned 8.37 ± 0.23 overfits; from scratch 8.18).
 
-Follow-ups on that configuration, `scripts/sta_memory_next.slurm <seed>` (array of 5, both stages each):
+Follow-ups on that configuration (split_seed42), `scripts/sta_memory_next.slurm <seed>` (array of 5, both stages each):
 S = 8 / 30 / 60, `--no-anchor` (test-like; its test predictions are the submission) and the
 plain-attention baseline `--step-keys features` (keys and query from the probe's embeddings instead of
 its predictions, nothing else changed). One row per configuration, mean ± sd over seeds and gate
@@ -186,12 +199,75 @@ outputs for the present clip from the last memory step instead of running the pr
 see `test_cached_present_equals_frozen_probe_and_reads_test_clips`); with it the run needs only the
 probe-steps folder (~2 GB), not the 17 GB token bank. The present branch (`probe`) and the memory steps
 now both read the hidden-test STA clips, so test events no longer fall back to the last bank clip.
+History length on the same setting: `scripts/sta_memory_hybrid_horizon.slurm <seed>` (S = 4 / 8 / 30,
+both stages; S = 16 is the main row). Results: next section.
 
 Measured cost: data loading ~0.25 ms/event; with the probe ~1.4 s per batch of 256 on 2 cores,
 i.e. about a minute per epoch on an 18-core Ice Lake node. Optional GPU: add
 `-p gpu_p100 --gpus-per-node=1` to `sbatch` and `export EPIC_GPU_ENV=<CUDA venv>`.
 
-## Outputs per run (`$EPIC_TEAM/results/sta_memory/<run>/`)
+## Results on the team split (hybrid-v3)
+
+Member 1's `hybrid-v3` (validation 9,466 events: 4,767 seen and 4,699 from the unseen participants
+P08 / P11 / P29). Probe steps of Member 2's `STA_factorized_seed<s>`, decoupled memory, present read
+from the stored probe outputs (`--present-encoder cached`). Action MT5R on the full validation set with
+Member 1's evaluator, mean ± sd over seeds 42 / 1 / 2 (probe seed = memory seed). Runs:
+`$EPIC_TEAM/results/sta_memory_hybrid-v3`; table: `sta_memory_summary.py --match psteps`.
+
+| Model (S = 16) | Action MT5R | Seen | Unseen | Verb | Noun | Tail | History (v / n) |
+|---|---|---|---|---|---|---|---|
+| Probe alone (Member 2) | 5.06 | | | | | | – |
+| Present-only control (`_3way_P`) | 5.01 ± 0.07 | 9.28 ± 0.49 | 4.18 ± 0.24 | 20.76 | 17.51 | 2.71 | 0 / 0 |
+| Memory from scratch (`_psteps`) | 5.08 ± 0.15 | 9.53 ± 0.54 | 4.11 ± 0.21 | 20.76 | 17.62 | 2.79 | 0.18 / 0.30 |
+| **Pre-trained memory, frozen** (`_psteps_warm_frozenmem`) | **5.13 ± 0.04** | 9.50 ± 0.43 | 4.14 ± 0.13 | 21.00 | 17.71 | 2.87 | 0.47 / 0.64 |
+| Plain attention, pre-trained, frozen (`_fkeys_warm_frozenmem`) | 5.04 ± 0.19 | 9.59 ± 0.44 | 3.71 ± 0.17 | 22.96 | 18.55 | 3.08 | 0.48 / 0.53 |
+| Memory only, stage 1 (`_memonly`) | 4.56 ± 0.16 | 8.47 ± 0.25 | 3.73 ± 0.36 | 14.77 | 16.02 | 2.42 | – |
+| Plain attention, memory only (`_fkeys_memonly`) | 4.44 ± 0.12 | 8.22 ± 0.39 | 3.72 ± 0.06 | 17.75 | 17.31 | 2.38 | – |
+
+**History length** (same setting, only S changes; `sta_memory_hybrid_horizon.slurm`):
+
+| S (s of history) | Memory only (stage 1) | Pre-trained memory, frozen | Seen | Unseen | History (v / n) |
+|---|---|---|---|---|---|
+| 4 | 4.25 ± 0.22 | 5.17 ± 0.13 | 9.81 ± 0.57 | 4.07 ± 0.23 | 0.42 / 0.54 |
+| 8 | 4.52 ± 0.15 | 5.05 ± 0.05 | 9.57 ± 0.29 | 3.91 ± 0.20 | 0.44 / 0.62 |
+| **16** | 4.56 ± 0.16 | **5.13 ± 0.04** | 9.50 ± 0.43 | 4.14 ± 0.13 | 0.47 / 0.64 |
+| 30 | 4.54 ± 0.16 | 5.12 ± 0.10 | 9.43 ± 0.20 | 4.11 ± 0.12 | 0.50 / 0.66 |
+
+What this shows:
+
+- **Pre-training makes the gate use the history** (0.18 / 0.30 from scratch → 0.47 / 0.64), and the
+  pre-trained frozen memory is the best and most stable memory row (5.13 ± 0.04). Its gain over the
+  present-only control (+0.12) is within seed noise.
+- **The gain is on seen participants only** (9.50 vs 9.28); on unseen participants the memory adds
+  nothing (4.14 vs 4.18). The larger split_seed42 gains (+0.40) came from knowing the participants:
+  that split had no unseen-participant validation.
+- **Action-guided keys beat plain attention** on action MT5R (5.13 vs 5.04) and clearly on unseen
+  participants (4.14 vs 3.71), with ~5× fewer key/query parameters; plain attention has higher verb and
+  noun MT5R taken separately.
+- **History length:** alone, the memory improves from 4 s to 8–16 s of history (4.25 → 4.56, more than
+  one sd) and then saturates, so it does retrieve information from the past. With the present clip, S
+  no longer matters (5.05–5.17, all within one sd) although the gate gives the history slightly more
+  weight as S grows (0.42 → 0.50 for verbs). S = 16 is kept: the most stable row and the best on unseen
+  participants; S = 4's higher mean (5.17) comes with three times the spread.
+- In the final model this memory is the history branch of Member 4's gate (H+P+F with the gate fixes,
+  5.23 ± 0.03, and the submitted variant with `factorized_pred_1664`, 5.19 ± 0.11): a tie with this row.
+  With logit adjustment, Member 2's 5-fold out-of-fold check on the 3-seed ensembles gives 6.72 ± 0.11
+  for this memory and 6.63 ± 0.14 for the submitted model (docs/MEMBER4_HYBRID_RESULTS.md).
+
+Caveats (also for the report):
+
+- **Selection on validation:** the best epoch of every run (stage 1 and stage 2) and the configuration
+  (S, keys, pre-training) were chosen on the same validation set that is reported, so all gains are
+  slightly optimistic; differences of about 0.1 are ties.
+- **The frozen probe is in-sample on training events:** its predictions (memory keys, present branch,
+  base logits) are more confident on training clips than on validation and test clips. This plausibly
+  pushes the gate towards the present branch during training and is one explanation for the gate
+  collapse; out-of-fold probe outputs for the training events would remove it.
+- **Cached present = probe up to float16:** `--present-encoder cached` reads the probe outputs stored in
+  float16, so its "probe alone" score can differ from Member 2's float32 number in the second decimal.
+- The ± values are over seeds only, on one fixed split.
+
+## Outputs per run (`$EPIC_TEAM/results/sta_memory_<split>/<run>/`, legacy split_seed42: `sta_memory/`)
 
 | file | for whom | content |
 |---|---|---|
@@ -204,25 +280,32 @@ i.e. about a minute per epoch on an 18-core Ice Lake node. Optional GPU: add
 
 ## Verification
 
-- 28 unit tests (`tests/test_history.py`, `tests/test_sta_training.py`): no clip after the
-  cutoff, masking, extractor edge rows, present-clip source, probe initialisation (model starts
-  exactly at the probe's logits), frozen probe unchanged by training, full training runs,
-  agreement with Member 1's `history_rows`. With Member 1's branch merged: 71 tests pass in total.
+- Unit tests in `tests/test_history.py` and `tests/test_sta_training.py`: no clip after the
+  cutoff, masking, extractor edge rows, present-clip source (hidden test included), probe
+  initialisation (model starts exactly at the probe's logits), frozen probe unchanged by training,
+  full training runs, agreement with Member 1's `history_rows`, refusal of a probe from another split
+  and of unseen participants in training. `python -m pytest -q tests` runs the whole suite (120 tests).
+- Stage-2 runs record the identity of their `--memory-init`; the Slurm jobs rerun a finished stage-2
+  run when its stage-1 checkpoint is newer (`sta_run_done` in `sta_memory_env.sh`). A non-finite
+  validation score stops the run with an error instead of leaving no `best.pt`.
 - Synthetic check with a signal placed **only 5–8 s before** each action (nothing in the
   present clip): S = 4 stays at chance (action MT5R 2.7%), S = 16 reaches 92.9%. The memory
   really retrieves information from the past, and the horizon matters.
 
-## Still needed from the team
+## Status of the earlier requests to the team
 
-- **Member 2 — hidden-test STA clips.** The extraction has the 67,217 training events only
-  (`EPIC_100_test.csv` was not in `$EPIC_WORK/EPIC-KITCHENS/annotations/`). The bank covers all
-  700 videos, so test predictions work (present = last bank clip, ≤ 1 s before the cutoff), but
-  training uses the exact clip. To match: copy `EPIC_100_test.csv` there, delete the shards of
-  the videos that contain test events, rerun the extraction (other shards are skipped) and
-  consolidate. Until then, the `_noanchor` ablation row is the model trained like the test.
-- **Member 2 — provenance check:** confirm only the self-supervised encoder/predictor weights of
-  `vjepa2_1_vitl_dist_vitG_384.pt` are loaded (the `ek100.yaml` config must not bring EK-100 probe weights).
-- **Member 1:** merge `member1-split-eval`; calibrate `val_outputs.npz` / `test_outputs.npz`
-  (tau on one half of the val videos, as in MEMBER1_SPLIT_EVAL.md) and package with AR.
-- **Member 4:** future latents per field (`[B, d]`) for `GatedAGAModel(future=...)` (done:
-  `FutureBranch`, `--future-encoder`; results in docs/MEMBER4_GATE_ABLATION.md).
+Resolved:
+
+- **Member 2 — hidden-test STA clips:** extracted into separate files (`test_events_index.csv`,
+  `sta_obs_test_tokens.npy`, ...). The present branch, the memory steps and Member 4's future branch
+  read them, so only the 27 cold-start test events use the training prior.
+- **Member 1:** `member1-split-eval` and the final packager (`--sta-runs`, `--mem-tau-v/-n`) are merged;
+  the submission averages the three seeds' `test_outputs.npz` and applies logit adjustment.
+- **Member 4:** future latents per field and the three-way gate (`FutureBranch`, `--future-encoder`,
+  gate fixes; docs/MEMBER4_PREDICTOR_GATE.md and MEMBER4_HYBRID_RESULTS.md).
+
+Still open:
+
+- **Member 2 — provenance check:** record the sha256 of the V-JEPA 2.1 checkpoint used for extraction
+  and confirm that only the self-supervised encoder/predictor weights are loaded (no EK-100 probe or
+  classifier weights).

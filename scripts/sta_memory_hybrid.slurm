@@ -44,7 +44,7 @@ run() {   # run NAME [train_sta_memory.py arguments...]; same restart rules as s
     local name="$1"; shift
     local out="$RESULTS/$name"
     echo "=== run $name ($(date +%H:%M))"
-    if [[ -f "$out/metrics.json" ]] && grep -q '"best_val":' "$out/metrics.json"; then
+    if sta_run_done "$out" "$@"; then
         echo "already done: $out"; return 0
     fi
     if [[ -d "$out" && -n "$(find "$out" -type f -mmin -20 -print -quit)" ]]; then
