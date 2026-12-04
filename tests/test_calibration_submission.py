@@ -44,6 +44,20 @@ def test_action_scores_without_bonus_match_the_product_ranking():
     assert all(len(set(row)) == 100 for row in ids)
 
 
+def test_all_actions_and_verb_weight_match_a_full_sort():
+    zv, zn = logits(300, seed=5)
+    rng = np.random.default_rng(6)
+    pmi = pair_pmi(rng.integers(0, NUM_VERBS, 4000), rng.integers(0, NUM_NOUNS, 4000))
+    ids, scores = action_scores(zv, zn, 0.5 * pmi, k=None, verb_weight=1.5, chunk=128)
+    lv = zv - np.log(np.exp(zv - zv.max(1, keepdims=True)).sum(1, keepdims=True)) - zv.max(1, keepdims=True)
+    ln = zn - np.log(np.exp(zn - zn.max(1, keepdims=True)).sum(1, keepdims=True)) - zn.max(1, keepdims=True)
+    full = (1.5 * lv[:, :, None] + ln[:, None, :] + 0.5 * pmi[None]).reshape(300, -1)
+    expected = np.lexsort((np.broadcast_to(np.arange(full.shape[1]), full.shape), -full), axis=1)[:, :100]
+    assert np.array_equal(ids, expected) and np.allclose(scores, np.take_along_axis(full, expected, axis=1))
+    grid, _ = action_scores(zv, zn, None, k=30)                          # without a pair term the grid
+    assert np.array_equal(grid[:, :30], action_scores(zv, zn, None, k=None)[0][:, :30])   # is exact
+
+
 def test_pmi_bonus_lifts_the_pair_seen_in_training():
     zv = np.zeros((1, NUM_VERBS))
     zn = np.zeros((1, NUM_NOUNS))
@@ -150,13 +164,16 @@ def test_tuning_script_runs_out_of_fold_for_each_leaderboard_metric(task, tmp_pa
         runs.append(str(tmp_path / f"{model}_seed{{seed}}"))
     out = tmp_path / "calibration.json"
     script("tune_calibration").main(["--task", task, "--runs", *runs, "--seeds", "1", "2", "--n-splits", "2",
-                                     "--taus", "0", "0.3", "--gammas", "0", "0.5", "--out", str(out)])
+                                     "--taus", "0", "0.3", "--gammas", "0", "0.5", "--verb-weights", "1", "1.5",
+                                     "--out", str(out)])
     res = json.loads(out.read_text())
     cold = sum(r["sta_cutoff"] < 0 for r in rows) if task == "STA" else 0
     assert res["events"] == len(rows) and res["cold_start_events"] == cold
     assert res["metric"] == ("Action Top-1" if task == "AR" else "Action MT5R")
-    assert set(res["rows"]) == {"Uncalibrated", "Logit adjustment (OOF)", "Logit adjustment + PMI (OOF)"}
-    assert len(res["fold_choices"]["Logit adjustment + PMI (OOF)"]) == 4
+    assert set(res["rows"]) == {"Uncalibrated", "Logit adjustment (OOF)", "Logit adjustment + PMI (OOF)",
+                                "+ verb weight (OOF)", "+ verb weight, all 29,100 actions (OOF)"}
+    assert len(res["fold_choices"]["+ verb weight (OOF)"]) == 4
+    assert res["final"]["verb_weight"] in (1, 1.5) and res["final"]["gamma"] in (0, 0.5)
     assert f"--{task.lower()}-pmi-gamma" in capsys.readouterr().out
 
 
@@ -195,9 +212,9 @@ def test_packager_ensembles_and_writes_action_output_for_both_tasks(tmp_path, mo
         "predict_test_probes.py", "--manifest-dir", str(m_dir), "--feature-dir", str(feat),
         "--results-root", str(results), "--seeds", "1", "2", "--out-dir", str(out),
         "--ar-runs", str(results / "AR_factorized_seed{seed}"), str(results / "AR_full_attn_seed{seed}"),
-        "--ar-tau-v", "0.1", "--ar-pmi-gamma", "0.25",
+        "--ar-tau-v", "0.1", "--ar-pmi-gamma", "0.25", "--ar-verb-weight", "1.25",
         "--sta-runs", str(results / "m3_seed{seed}"), str(results / "m4_seed{seed}"),
-        "--sta-tau-v", "0.2", "--sta-tau-n", "0.6", "--sta-pmi-gamma", "0.25"])
+        "--sta-tau-v", "0.2", "--sta-tau-n", "0.6", "--sta-pmi-gamma", "0.25", "--sta-all-actions"])
     script("predict_test_probes").main()
     ar = torch.load(out / "submission.pt", weights_only=False)
     sta = torch.load(out / "submission_sta.pt", weights_only=False)
@@ -205,6 +222,7 @@ def test_packager_ensembles_and_writes_action_output_for_both_tasks(tmp_path, mo
     info = json.loads((out / "submission_info.json").read_text())
     assert info["ar"]["pmi_gamma"] == 0.25 and len(info["ar"]["source"]) == 2 and info["ar"]["action_output"]
     assert info["sta"]["tau_v"] == 0.2 and len(info["sta"]["source"]) == 2 and info["sta"]["action_output"]
+    assert info["ar"]["verb_weight"] == 1.25 and info["sta"]["all_actions"] and not info["ar"]["all_actions"]
     # cold-start rows keep the runs' prior scores (no logit adjustment); the others are adjusted
     runs = [np.load(results / f"{m}_seed{s}" / "test_outputs.npz") for m in ("m3", "m4") for s in (1, 2)]
     seed_avg = [(runs[0]["verb_logits"] + runs[1]["verb_logits"]) / 2, (runs[2]["verb_logits"] + runs[3]["verb_logits"]) / 2]

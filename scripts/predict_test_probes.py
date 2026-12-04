@@ -13,7 +13,7 @@ of its seeds' logits, several models are combined by the mean of their log-softm
 (``calibration.combine_models``). AR runs are Member 2 probe runs (best.pt, mode read from it).
 
 With --ar-pmi-gamma / --sta-pmi-gamma > 0 the file also carries Codabench's optional ``action_output``
-(the 100 best (verb, noun) scores per event, log p_v + log p_n + gamma * PMI), which the scorer then
+(the 100 best (verb, noun) scores per event, w * log p_v + log p_n + gamma * PMI), which the scorer then
 uses for the action metrics (AR Action Top-1, STA Action MT5R). The calibration is
 ``epic_starter.calibration.calibrate_scores``, the function ``scripts/tune_calibration.py`` tunes out of
 fold on validation for each task's leaderboard metric; take the runs, taus and gamma from its output.
@@ -103,6 +103,7 @@ def main():
     p.add_argument("--ar-tau-n", type=float, default=0.0)
     p.add_argument("--ar-pmi-gamma", type=float, default=0.0,
                    help="weight of the training PMI in the AR action scores (action_output); 0 = none")
+    p.add_argument("--ar-verb-weight", type=float, default=1.0, help="w in the AR action scores")
     p.add_argument("--sta-runs", nargs="+", default=None,
                    help="memory run folder(s) with {seed} (test_outputs.npz), e.g. $EPIC_TEAM/results/"
                         "sta_memory_hybrid-v3/decoupled_S16_seed{seed}_psteps_3way_HPF_p1664_warm_frozenmem_gfix; "
@@ -115,10 +116,14 @@ def main():
     p.add_argument("--sta-pmi-gamma", type=float, default=0.0,
                    help="with --sta-runs: weight of the training PMI in the STA action scores (action_output); "
                         "0 = no action_output, actions from the verb x noun product")
+    p.add_argument("--sta-verb-weight", type=float, default=1.0, help="w in the STA action scores")
     p.add_argument("--pmi-alpha", type=float, default=0.05, help="PMI count smoothing (as in tuning)")
+    for task in ("ar", "sta"):
+        p.add_argument(f"--{task}-all-actions", action="store_true",
+                       help=f"{task.upper()}: rank all 29,100 actions per event instead of the top-30 verbs x top-30 nouns")
     args = p.parse_args()
-    if args.sta_pmi_gamma and not args.sta_runs:
-        p.error("--sta-pmi-gamma needs --sta-runs")
+    if (args.sta_pmi_gamma or args.sta_verb_weight != 1.0 or args.sta_all_actions) and not args.sta_runs:
+        p.error("--sta-pmi-gamma / --sta-verb-weight / --sta-all-actions need --sta-runs")
     for new, old in (("sta_tau_v", "mem_tau_v"), ("sta_tau_n", "mem_tau_n")):
         if getattr(args, old) is not None:
             if getattr(args, new) is not None and getattr(args, new) != getattr(args, old):
@@ -156,9 +161,11 @@ def main():
               for run in args.ar_runs]
     ar_v, ar_n, ar_ids, ar_scores = calibrate_scores(
         combine_models([m[0] for m in models]), combine_models([m[1] for m in models]),
-        log_pi_v_ar, log_pi_n_ar, pmi_ar, tau_v=args.ar_tau_v, tau_n=args.ar_tau_n, gamma=args.ar_pmi_gamma)
+        log_pi_v_ar, log_pi_n_ar, pmi_ar, tau_v=args.ar_tau_v, tau_n=args.ar_tau_n, gamma=args.ar_pmi_gamma,
+        verb_weight=args.ar_verb_weight, k=None if args.ar_all_actions else 30)
     ar_v, ar_n = ar_v.astype(np.float32), ar_n.astype(np.float32)
-    ar_actions = action_output_dicts(ar_ids, ar_scores) if args.ar_pmi_gamma else None
+    ar_custom = args.ar_pmi_gamma or args.ar_verb_weight != 1.0 or args.ar_all_actions
+    ar_actions = action_output_dicts(ar_ids, ar_scores) if ar_custom else None
 
     sta_actions = None
     if args.sta_runs:
@@ -169,9 +176,10 @@ def main():
             raise ValueError("cold-start rows differ between runs or from test_events_index.csv")
         sta_v, sta_n, act_ids, act_scores = calibrate_scores(
             combine_models([r[0] for r in runs]), combine_models([r[1] for r in runs]), log_pi_v, log_pi_n, pmi,
-            tau_v=args.sta_tau_v, tau_n=args.sta_tau_n, gamma=args.sta_pmi_gamma, cold=cold)
+            tau_v=args.sta_tau_v, tau_n=args.sta_tau_n, gamma=args.sta_pmi_gamma, cold=cold,
+            verb_weight=args.sta_verb_weight, k=None if args.sta_all_actions else 30)
         sta_v, sta_n = sta_v.astype(np.float32), sta_n.astype(np.float32)
-        if args.sta_pmi_gamma:
+        if args.sta_pmi_gamma or args.sta_verb_weight != 1.0 or args.sta_all_actions:
             sta_actions = action_output_dicts(act_ids, act_scores)
     else:
         # 2. STA 3-seed ensemble + marginal logit adjustment + cold-start prior (tau=0 for cutoff < 0)
@@ -211,7 +219,8 @@ def write_record(path: Path, args, events: int, cold: int, ar_action_output: boo
     except (OSError, subprocess.CalledProcessError):
         commit = None
     sta = ({"source": args.sta_runs, "seeds": args.seeds, "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n,
-            "pmi_gamma": args.sta_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": sta_action_output}
+            "pmi_gamma": args.sta_pmi_gamma, "verb_weight": args.sta_verb_weight, "pmi_alpha": args.pmi_alpha,
+            "all_actions": args.sta_all_actions, "action_output": sta_action_output}
            if args.sta_runs else
            {"source": str(Path(args.results_root) / "STA_factorized_seed{seed}"), "seeds": args.seeds,
             "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n, "action_output": False})
@@ -219,7 +228,8 @@ def write_record(path: Path, args, events: int, cold: int, ar_action_output: boo
         "events": events, "cold_start_sta_events": cold, "git_commit": commit,
         "manifest_dir": args.manifest_dir, "feature_dir": args.feature_dir,
         "ar": {"source": args.ar_runs, "seeds": args.seeds, "tau_v": args.ar_tau_v, "tau_n": args.ar_tau_n,
-               "pmi_gamma": args.ar_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": ar_action_output},
+               "pmi_gamma": args.ar_pmi_gamma, "verb_weight": args.ar_verb_weight, "pmi_alpha": args.pmi_alpha,
+               "all_actions": args.ar_all_actions, "action_output": ar_action_output},
         "sta": sta}, indent=2), encoding="utf-8")
 
 
