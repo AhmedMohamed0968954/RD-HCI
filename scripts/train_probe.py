@@ -90,7 +90,15 @@ def main():
     parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--train-on-val", action="store_true",
+                        help="final model: train on train + validation events, no model selection; use with "
+                             "--stop-after (the best epoch of the run with validation) and keep --epochs for the "
+                             "same learning-rate schedule. best.pt is the model after --stop-after epochs")
+    parser.add_argument("--stop-after", type=int, default=None,
+                        help="stop after this many epochs of the --epochs cosine schedule")
     args = parser.parse_args()
+    if args.train_on_val and not args.stop_after:
+        parser.error("--train-on-val needs --stop-after (no validation set is left to select an epoch)")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -104,6 +112,8 @@ def main():
     all_train_rows = read_manifest(m_dir / f"train_{args.task.lower()}.jsonl")
     all_val_rows = read_manifest(m_dir / f"val_{args.task.lower()}.jsonl")
 
+    if args.train_on_val:
+        all_train_rows = all_train_rows + all_val_rows
     train_rows = [r for r in all_train_rows if r["narration_id"] in bank.row]
     val_rows = [r for r in all_val_rows if r["narration_id"] in bank.row]
     if not train_rows or not val_rows:
@@ -150,7 +160,8 @@ def main():
     best_score = -1.0
     history = []
 
-    for epoch in range(1, args.epochs + 1):
+    last_epoch = min(args.epochs, args.stop_after or args.epochs)
+    for epoch in range(1, last_epoch + 1):
         model.train()
         total_loss = 0.0
         steps = 0
@@ -169,6 +180,13 @@ def main():
             total_loss += float(loss.item())
             steps += 1
         scheduler.step()
+
+        if args.train_on_val:            # validation events are in training: no selection, no scores
+            print(f"Epoch {epoch:02d} | Loss: {total_loss / max(1, steps):.4f} (train + validation)", flush=True)
+            if epoch == last_epoch:
+                torch.save({"model": model.state_dict(), "mode": args.mode, "task": args.task, "epoch": int(epoch),
+                            "trained_on": "train + validation", "metrics": None}, out_dir / "best.pt")
+            continue
 
         model.eval()
         all_v_scores, all_n_scores, all_yv, all_yn, all_prior, all_nids = [], [], [], [], [], []
@@ -233,6 +251,9 @@ def main():
             )
             (out_dir / "best_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
+    if args.train_on_val:
+        print(f"Finished {args.task} ({args.mode}) on train + validation, {last_epoch} epochs -> {out_dir / 'best.pt'}")
+        return
     (out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     print(f"Finished {args.task} ({args.mode}) -> Best primary score: {best_score:.2f}% saved to {out_dir}")
 
