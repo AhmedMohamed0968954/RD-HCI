@@ -141,6 +141,8 @@ def extract_video_events(
         clip = preprocess_clip(np.stack(filled, axis=0), target_size=img_size, crop_mode="bottom_center")
         ev_idx, kind = win_meta[wi]
         max_pts = float(best_pts[wi].max())
+        if win_inc[wi] and max_pts > win_ends[wi] + 1e-5:
+            raise AssertionError(f"PTS leakage: {max_pts} > {win_ends[wi]}")
         if kind == "ar":
             ar_clip_end_s[ev_idx] = max_pts
             ar_batch.append(clip)
@@ -165,9 +167,11 @@ def extract_video_events(
         origin = float((stream.start_time or 0) * stream.time_base)
 
         for frame in container.decode(video=0):
-            if frame.pts is None:
+            if frame.pts is None or frame.time_base is None or frame.is_corrupt:
                 continue
-            when = float(frame.pts * frame.time_base) - origin
+            when = float(frame.pts * stream.time_base) - origin
+            if when < 0.0:
+                continue
 
             while ptr < n_tot and win_starts[order[ptr]] <= when + 1e-6:
                 wi = int(order[ptr])
@@ -262,7 +266,9 @@ def run_extract(args):
         if not vpath.is_file():
             raise FileNotFoundError(f"Missing video: {vpath}")
         res = extract_video_events(vpath, by_video[vid], extractor, img_size=args.img_size, batch_size=args.batch_size)
-        np.savez(shard_path, **res)
+        tmp_path = shard_path.with_name(f"{vid}.tmp.npz")
+        np.savez(tmp_path, **res)
+        tmp_path.replace(shard_path)
         if idx % 10 == 0 or idx == len(my_videos):
             print(f"[Rank {args.rank}] {idx}/{len(my_videos)} done (last={vid}, events={len(by_video[vid])})", flush=True)
 
@@ -290,7 +296,7 @@ def run_consolidate(args):
     test_use_prior = np.ones(n_test, dtype=bool)
     filled_test = np.zeros(n_test, dtype=bool)
 
-    shards = sorted(shard_dir.glob("*.npz"))
+    shards = sorted(p for p in shard_dir.glob("*.npz") if not p.name.endswith(".tmp.npz"))
     print(f"Consolidating {len(shards)} shards in RAM...", flush=True)
     for s_idx, sp in enumerate(shards, 1):
         with np.load(sp, allow_pickle=False) as d:

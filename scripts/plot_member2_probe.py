@@ -5,6 +5,7 @@ Generate Member 2 Mid-Term Presentation Figures:
 """
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import sys
 import numpy as np
@@ -16,7 +17,7 @@ from epic_starter.models.factorized_probe import TokenBank, FactorizedAttentiveP
 
 
 def main():
-    epic_work = Path("/lustre1/scratch/394/vsc39484/epic-kitchens")
+    epic_work = Path(os.environ["EPIC_WORK"])
     feat_dir = epic_work / "team/features/vjepa21_vitl384_f16"
     manifest_dir = epic_work / "team/manifests/split_seed42"
     res_root = epic_work / "team/results/member2_probe_full"

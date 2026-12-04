@@ -1,25 +1,27 @@
 #!/bin/bash -l
 #SBATCH --clusters=mindwell
 #SBATCH --partition=gpu_b200
-#SBATCH --account=lp_deeplearning_gt_2026b
+# Submit with: sbatch -A "$EPIC_ACCOUNT" scripts/extract_vjepa21.slurm
 #SBATCH --job-name=vjepa-smoke
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --gpus-per-node=1
 #SBATCH --time=01:00:00
-#SBATCH --output=/lustre1/scratch/394/vsc39450/RD-HCI/logs/%x-%j.out
+#SBATCH --output=logs/%x-%j.out
 
 set -euo pipefail
 
-export EPIC_WORK=/lustre1/scratch/394/vsc39484/epic-kitchens
-VJEPA_REPO=/lustre1/scratch/394/vsc39450/pretrained/vjepa2
-CKPT=/lustre1/scratch/394/vsc39450/pretrained/vjepa2_1_vitl_384.pt
+export EPIC_PROJECT="${EPIC_PROJECT:-$PWD}"
+export EPIC_WORK="${EPIC_WORK:?Set EPIC_WORK to the EPIC-KITCHENS workspace}"
+export EPIC_TEAM="${EPIC_TEAM:-$EPIC_WORK/team}"
+VJEPA_REPO="${VJEPA_REPO:?Set VJEPA_REPO to the vjepa2 repository}"
+CKPT="${VJEPA_CKPT:?Set VJEPA_CKPT to vjepa2_1_vitl_384.pt}"
 OUT_DIR="$EPIC_WORK/team/features/vjepa21-smoke-${SLURM_JOB_ID}"
 
-cd /lustre1/scratch/394/vsc39450/RD-HCI
+cd "$EPIC_PROJECT"
 module load Python/3.13.5-GCCcore-14.3.0
-source /data/leuven/394/vsc39450/venvs/procgen_rl/bin/activate
+source "${EPIC_VENV:?Set EPIC_VENV to your Python virtualenv}/bin/activate"
 
 test -r "$EPIC_WORK/EPIC-KITCHENS/annotations/EPIC_100_train.csv"
 test -d "$EPIC_WORK/EPIC-KITCHENS/videos_640x360"

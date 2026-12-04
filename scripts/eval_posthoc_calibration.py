@@ -11,6 +11,7 @@ Plan Item 3 (Members 1 + 2):
 """
 from __future__ import annotations
 import json
+import os
 import json.encoder
 json.encoder.c_make_encoder = None
 from pathlib import Path
@@ -81,13 +82,15 @@ def eval_action_subsets(topa: np.ndarray, ya: np.ndarray, unseen_m: np.ndarray, 
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="Post-hoc calibration study (defaults: Member 2's probes).")
-    ap.add_argument("--res-root", default="/lustre1/scratch/394/vsc39484/epic-kitchens/team/results/member2_probe_hybrid")
+    ap.add_argument("--res-root", default=os.path.join(os.environ.get("EPIC_TEAM", ""), "results", "member2_probe_hybrid") if os.environ.get("EPIC_TEAM") else None)
     ap.add_argument("--sta-run", action="append", default=[],
                     help="extra STA run name with {seed}, e.g. decoupled_S16_seed{seed}_psteps_warm_frozenmem "
                          "(Member 3); replaces the default model list when given")
     ap.add_argument("--manifest-dir", default="manifests/hybrid-v3")
     args = ap.parse_args(argv)
     m_dir = Path(args.manifest_dir)
+    if not args.res_root:
+        ap.error("Specify --res-root or set EPIC_TEAM")
     res_root = Path(args.res_root)
     tail_info = json.loads((m_dir / "tail_classes.json").read_text(encoding="utf-8"))
     tail_verbs = set(tail_info["verbs"])

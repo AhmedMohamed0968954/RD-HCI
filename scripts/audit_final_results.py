@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import sys
 import numpy as np
@@ -13,7 +14,7 @@ from epic_starter.data.manifests import read_manifest
 from epic_starter.epic_metrics import action_top5, evaluate_breakdown, probabilities
 
 m_dir = Path("manifests/hybrid-v3")
-team = Path("/lustre1/scratch/394/vsc39484/epic-kitchens/team")
+team = Path(os.environ["EPIC_TEAM"])
 m2_root = team / "results/member2_probe_hybrid"
 m34_root = team / "results/sta_memory_hybrid-v3"
 sub_dir = team / "results/final_submission"
