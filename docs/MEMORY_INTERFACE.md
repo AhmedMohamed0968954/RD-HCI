@@ -254,6 +254,30 @@ What this shows:
   With logit adjustment, Member 2's 5-fold out-of-fold check on the 3-seed ensembles gives 6.72 ± 0.11
   for this memory and 6.63 ± 0.14 for the submitted model (docs/MEMBER4_HYBRID_RESULTS.md).
 
+### STA action scores with PMI (submission)
+
+Codabench ranks actions from the verb × noun product unless each event carries exactly 100
+`'<verb>,<noun>': score` entries in `action_output`; it then uses those. `calibrate_sta`
+(`epic_starter/calibration.py`) is the one function that is tuned on validation and applied to the hidden
+test: logit adjustment on the verb / noun scores, and log p_v + log p_n + γ · PMI(v, n) for the action
+scores, with the class prior and the PMI from training labels only and the cold-start events left at their
+training prior. `scripts/tune_sta_calibration.py` tunes (τ_v, τ_n, γ) on the 3-seed validation ensemble
+out of fold (video halves stratified by seen / unseen participants, MT5R once over all 9,466 events, 5
+random halvings) and refits them on all of validation for the hidden test;
+`predict_test_probes.py --sta-pmi-gamma` writes the `action_output` and a `submission_info.json`.
+
+Submitted model (H+P+F `factorized_pred_1664`, all three gate fixes), Action MT5R out of fold:
+
+| Calibration | Action | Seen | Unseen | Tail | Verb | Noun |
+|---|---|---|---|---|---|---|
+| Uncalibrated | 5.61 | 10.83 | 4.43 | 3.17 | 22.12 | 20.08 |
+| Logit adjustment | 6.63 ± 0.14 | 12.88 ± 0.20 | 4.77 ± 0.11 | 4.81 ± 0.20 | 26.53 ± 1.01 | 23.21 ± 0.39 |
+| Logit adjustment + PMI | **7.18 ± 0.20** | 14.10 ± 0.33 | 5.25 ± 0.06 | 5.27 ± 0.42 | 23.27 ± 1.17 | 23.41 ± 0.88 |
+
+The PMI term improves every action column; the verb MT5R drops because the jointly tuned τ_v is lower
+(the pair term then corrects the actions). Refit on all of validation: τ_v = 0.2, τ_n = 0.6, γ = 0.25.
+The logit-adjustment row reproduces Member 2's out-of-fold number (6.63 ± 0.14).
+
 Caveats (also for the report):
 
 - **Selection on validation:** the best epoch of every run (stage 1 and stage 2) and the configuration
