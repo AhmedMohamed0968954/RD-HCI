@@ -121,7 +121,27 @@ def main():
     for task in ("ar", "sta"):
         p.add_argument(f"--{task}-all-actions", action="store_true",
                        help=f"{task.upper()}: rank all 29,100 actions per event instead of the top-30 verbs x top-30 nouns")
+    for task in ("ar", "sta"):
+        p.add_argument(f"--{task}-calibration", default=None,
+                       help=f"JSON written by scripts/tune_calibration.py --task {task.upper()}: takes its runs and "
+                            f"final parameters (overrides the other --{task}-* options)")
     args = p.parse_args()
+    for task in ("ar", "sta"):
+        path = getattr(args, f"{task}_calibration")
+        if path:
+            tuned = json.loads(Path(path).read_text(encoding="utf-8"))
+            if tuned.get("task") != task.upper():
+                p.error(f"{path} was tuned for {tuned.get('task')}, not {task.upper()}")
+            final = tuned["final"]
+            setattr(args, f"{task}_runs", tuned["runs"])
+            for key, value in (("tau_v", final["tau_v"]), ("tau_n", final["tau_n"]), ("pmi_gamma", final["gamma"]),
+                               ("verb_weight", final["verb_weight"]), ("all_actions", final["all_actions"])):
+                setattr(args, f"{task}_{key}", value)
+            if task == "sta":
+                args.mem_tau_v = args.mem_tau_n = None
+            if tuned["pmi_alpha"] != args.pmi_alpha:
+                p.error(f"{path} used --pmi-alpha {tuned['pmi_alpha']}, not {args.pmi_alpha}")
+            print(f"{task.upper()} calibration from {path}: runs {tuned['runs']}, {final}")
     if (args.sta_pmi_gamma or args.sta_verb_weight != 1.0 or args.sta_all_actions) and not args.sta_runs:
         p.error("--sta-pmi-gamma / --sta-verb-weight / --sta-all-actions need --sta-runs")
     for new, old in (("sta_tau_v", "mem_tau_v"), ("sta_tau_n", "mem_tau_n")):
@@ -226,6 +246,7 @@ def write_record(path: Path, args, events: int, cold: int, ar_action_output: boo
             "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n, "action_output": False})
     path.write_text(json.dumps({
         "events": events, "cold_start_sta_events": cold, "git_commit": commit,
+        "calibration_files": {"ar": args.ar_calibration, "sta": args.sta_calibration},
         "manifest_dir": args.manifest_dir, "feature_dir": args.feature_dir,
         "ar": {"source": args.ar_runs, "seeds": args.seeds, "tau_v": args.ar_tau_v, "tau_n": args.ar_tau_n,
                "pmi_gamma": args.ar_pmi_gamma, "verb_weight": args.ar_verb_weight, "pmi_alpha": args.pmi_alpha,

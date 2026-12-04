@@ -223,6 +223,23 @@ def test_packager_ensembles_and_writes_action_output_for_both_tasks(tmp_path, mo
     assert info["ar"]["pmi_gamma"] == 0.25 and len(info["ar"]["source"]) == 2 and info["ar"]["action_output"]
     assert info["sta"]["tau_v"] == 0.2 and len(info["sta"]["source"]) == 2 and info["sta"]["action_output"]
     assert info["ar"]["verb_weight"] == 1.25 and info["sta"]["all_actions"] and not info["ar"]["all_actions"]
+    # the same package from tune_calibration.py JSON files instead of flags
+    for task, runs, final in (("AR", ["AR_factorized_seed{seed}", "AR_full_attn_seed{seed}"],
+                               {"tau_v": 0.1, "tau_n": 0.0, "gamma": 0.25, "verb_weight": 1.25, "all_actions": False}),
+                              ("STA", ["m3_seed{seed}", "m4_seed{seed}"],
+                               {"tau_v": 0.2, "tau_n": 0.6, "gamma": 0.25, "verb_weight": 1.0, "all_actions": True})):
+        (tmp_path / f"{task}.json").write_text(json.dumps({"task": task, "runs": [str(results / r) for r in runs],
+                                                           "pmi_alpha": 0.05, "final": final}))
+    monkeypatch.setattr(sys, "argv", [
+        "predict_test_probes.py", "--manifest-dir", str(m_dir), "--feature-dir", str(feat),
+        "--results-root", str(results), "--seeds", "1", "2", "--out-dir", str(tmp_path / "zip2"),
+        "--ar-calibration", str(tmp_path / "AR.json"), "--sta-calibration", str(tmp_path / "STA.json")])
+    script("predict_test_probes").main()
+    for name in ("submission.pt", "submission_sta.pt"):
+        a_, b_ = (torch.load(d / name, weights_only=False) for d in (out, tmp_path / "zip2"))
+        assert all(x["action_output"] == y["action_output"] for x, y in zip(a_, b_))
+    assert json.loads((tmp_path / "zip2" / "submission_info.json").read_text())["calibration_files"]["sta"]
+
     # cold-start rows keep the runs' prior scores (no logit adjustment); the others are adjusted
     runs = [np.load(results / f"{m}_seed{s}" / "test_outputs.npz") for m in ("m3", "m4") for s in (1, 2)]
     seed_avg = [(runs[0]["verb_logits"] + runs[1]["verb_logits"]) / 2, (runs[2]["verb_logits"] + runs[3]["verb_logits"]) / 2]
