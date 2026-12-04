@@ -3,8 +3,8 @@
 The calibration is ``epic_starter.calibration.calibrate_scores``, the same function the packager
 (``scripts/predict_test_probes.py``) applies to the hidden test:
 
-    verb / noun scores   z - tau * log pi                 (logit adjustment, tau_v and tau_n)
-    action scores        log p_v + log p_n + gamma * PMI  (pair term, sent as ``action_output``)
+    verb / noun scores   z - tau * log pi                     (logit adjustment, tau_v and tau_n)
+    action scores        w * log p_v + log p_n + gamma * PMI  (sent as ``action_output``)
 
 with pi and PMI from the training split only and STA cold-start events (no video before the cutoff)
 left at their training prior. It is applied to exactly what is submitted: for each model the average
@@ -18,9 +18,12 @@ Protocol (no validation label is used to score the parameters it chose): validat
 in two halves, stratified by seen / unseen participants; (tau_v, tau_n, gamma) is chosen on one half
 and applied to the other, and vice versa. The metric is computed once over the concatenated
 out-of-fold predictions of all validation events (scoring halves separately inflates MT5R), and the
-procedure is repeated for several random halvings (mean ± sd). Three rows use the same protocol:
-uncalibrated, logit adjustment only (gamma = 0), and logit adjustment + PMI. The parameters for the
-hidden test are then refit on all validation events; the out-of-fold score is their estimate. Epochs
+procedure is repeated for several random halvings (mean ± sd). Rows with the same protocol:
+uncalibrated; logit adjustment only (gamma = 0, w = 1); + PMI (tau_v, tau_n, gamma; w = 1); + verb
+weight (then w and gamma with the taus kept); and that last row scored over all 29,100 actions instead
+of each event's top-30 verbs x top-30 nouns (same fold choices; the grid is used for the search). The
+parameters for the hidden test are then refit on all validation events; the out-of-fold score is their
+estimate. Epochs
 and configurations were already selected on this validation split, so all rows share that (small)
 optimism; comparing models or ensembles by these rows adds a little more.
 
@@ -52,6 +55,7 @@ from epic_starter.epic_metrics import rank5, scores_for
 
 DEFAULT_TAUS = {"STA": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "AR": [0.0, 0.05, 0.1, 0.15, 0.2, 0.3]}
 DEFAULT_GAMMAS = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0]
+DEFAULT_VERB_WEIGHTS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 METRIC = {"AR": "top1", "STA": "mt5r"}
 K = 30      # candidate verbs / nouns per event, as in calibration.action_scores
 
@@ -121,11 +125,11 @@ class Grid:
         cand = np.argsort(-logp, axis=1, kind="stable")[:, :K]
         return cand, np.take_along_axis(logp, cand, axis=1)
 
-    def top5(self, rows, i, j, gammas):
+    def top5(self, rows, i, j, gammas, verb_weight=1.0):
         cv, lv = self.v[i][0][rows], self.v[i][1][rows]
         cn, ln = self.n[j][0][rows], self.n[j][1][rows]
         m = len(cv)
-        base = (lv[:, :, None] + ln[:, None, :]).reshape(m, -1)
+        base = (verb_weight * lv[:, :, None] + ln[:, None, :]).reshape(m, -1)
         ids = (cv[:, :, None] * NUM_NOUNS + cn[:, None, :]).reshape(m, -1)
         pmi = self.pmi[cv[:, :, None], cn[:, None, :]].reshape(m, -1)
         out = []
@@ -160,11 +164,14 @@ def main(argv=None):
     ap.add_argument("--n-splits", type=int, default=5, help="random halvings of the validation videos")
     ap.add_argument("--taus", nargs="+", type=float, help="default: 0..0.6 (STA), 0..0.3 (AR)")
     ap.add_argument("--gammas", nargs="+", type=float, default=DEFAULT_GAMMAS)
+    ap.add_argument("--verb-weights", nargs="+", type=float, default=DEFAULT_VERB_WEIGHTS)
     ap.add_argument("--pmi-alpha", type=float, default=0.05)
     ap.add_argument("--out", help="write the table and the refit parameters here (JSON)")
     a = ap.parse_args(argv)
     if 0.0 not in a.gammas:
         ap.error("--gammas must include 0 (the logit-adjustment-only row)")
+    if 1.0 not in a.verb_weights:
+        ap.error("--verb-weights must include 1")
     taus = a.taus or DEFAULT_TAUS[a.task]
     metric = METRIC[a.task]
     label = "Action Top-1" if a.task == "AR" else "Action MT5R"
@@ -196,39 +203,53 @@ def main(argv=None):
           f"\n{n} validation events ({unseen.sum()} unseen participants, {cold.sum()} cold start), seeds {a.seeds}, "
           f"tuned for {label}", flush=True)
 
-    def calibrated(tv, tn, g):
-        v, nn, act, _ = calibrate_scores(zv, zn, log_pi_v, log_pi_n, pmi, tv, tn, g, cold=cold, top=5)
+    def calibrated(tv, tn, g, w=1.0, k=30):
+        v, nn, act, _ = calibrate_scores(zv, zn, log_pi_v, log_pi_n, pmi, tv, tn, g, cold=cold, top=5,
+                                         verb_weight=w, k=k)
         return act, rank5(v), rank5(nn)
 
     top_cold, raw_v, raw_n = calibrated(0.0, 0.0, 0.0)          # cold rows never change
     grid = Grid(zv[warm], zn[warm], log_pi_v, log_pi_n, pmi, taus)
     warm_index = np.cumsum(warm) - 1                              # event -> row of the warm grid
 
-    def tune(fit, gammas):
-        """(score, (tau_v, tau_n, gamma)) with the best action metric on the events ``fit``."""
+    def tune(fit, gammas, weights=(1.0,)):
+        """(score, (tau_v, tau_n, gamma, w)) with the best action metric on the events ``fit``: taus and
+        gamma at w = 1, then (with more than one w) w and gamma with those taus kept."""
         rw = np.zeros(warm.sum(), dtype=bool)
         rw[warm_index[fit & warm]] = True
         rc = fit & cold
         y = np.concatenate([ya[warm][rw], ya[rc]])
-        best = (-1.0, None)
-        for i, tv in enumerate(taus):
-            for j, tn in enumerate(taus):
-                for g, top in zip(gammas, grid.top5(rw, i, j, gammas)):
-                    value = score(y, np.concatenate([top, top_cold[rc]]), metric)
-                    if value > best[0] + 1e-12:
-                        best = (value, (tv, tn, g))
+
+        def search(pairs, ws, gs):
+            best = (-1.0, None)
+            for (i, j) in pairs:
+                for w in ws:
+                    for g, top in zip(gs, grid.top5(rw, i, j, gs, w)):
+                        value = score(y, np.concatenate([top, top_cold[rc]]), metric)
+                        if value > best[0] + 1e-12:
+                            best = (value, (taus[i], taus[j], g, w))
+            return best
+
+        best = search([(i, j) for i in range(len(taus)) for j in range(len(taus))], [1.0], gammas)
+        if len(weights) > 1:
+            tv, tn = best[1][0], best[1][1]
+            second = search([(taus.index(tv), taus.index(tn))], weights, gammas)
+            if second[0] > best[0] + 1e-12:
+                best = second
         return best
 
-    def oof(gammas):
-        """Out-of-fold breakdown per halving and the parameters chosen in each fold."""
+    def oof(gammas, weights=(1.0,), k_final=30, fixed=None):
+        """Out-of-fold breakdown per halving and the parameters chosen in each fold; ``fixed`` re-scores
+        given fold choices (with k_final candidates) instead of tuning."""
         per_split, chosen = [], []
+        folds = iter(fixed) if fixed is not None else None
         for split in range(a.n_splits):
             first = halves(videos, unseen, split)
             top_a, top_v, top_n = top_cold.copy(), raw_v.copy(), raw_n.copy()
             for fit, apply in ((first, ~first), (~first, first)):
-                _, params = tune(fit, gammas)
+                params = next(folds) if folds is not None else tune(fit, gammas, weights)[1]
                 chosen.append(params)
-                act, v, nn = calibrated(*params)
+                act, v, nn = calibrated(*params, k=k_final)
                 top_a[apply], top_v[apply], top_n[apply] = act[apply], v[apply], nn[apply]
             per_split.append(breakdown(ya, yv, yn, top_a, top_v, top_n, unseen, tail_a, metric))
         return per_split, chosen
@@ -241,37 +262,53 @@ def main(argv=None):
     raw = breakdown(ya, yv, yn, top_cold, raw_v, raw_n, unseen, tail_a, metric)
     la_splits, la_chosen = oof([0.0])
     pmi_splits, pmi_chosen = oof(a.gammas)
+    w_splits, w_chosen = oof(a.gammas, a.verb_weights)
+    all_splits, _ = oof(a.gammas, k_final=None, fixed=w_chosen)
     all_rows = np.ones(n, dtype=bool)
-    la_fit, pmi_fit = tune(all_rows, [0.0]), tune(all_rows, a.gammas)
+    fits = {"logit_adjustment": tune(all_rows, [0.0]), "logit_adjustment_pmi": tune(all_rows, a.gammas),
+            "logit_adjustment_pmi_verb_weight": tune(all_rows, a.gammas, a.verb_weights)}
 
     # The refit parameters, re-scored with the packaged function itself (guards the cached grid).
-    for name, (value, params) in (("logit adjustment", la_fit), ("logit adjustment + PMI", pmi_fit)):
+    for name, (value, params) in fits.items():
         check = score(ya, calibrated(*params)[0], metric)
         if abs(check - value) > 1e-6:
             raise RuntimeError(f"{name}: cached grid {value:.4f} != calibrate_scores {check:.4f}")
+    # the hidden-test parameters come from the best out-of-fold row (the verb weight only if it helped there)
+    use_weight = summary(w_splits)["action"][0] > summary(pmi_splits)["action"][0]
+    final = fits["logit_adjustment_pmi_verb_weight" if use_weight else "logit_adjustment_pmi"]
+    final_all = score(ya, calibrated(*final[1], k=None)[0], metric)
 
     rows_out = [("Uncalibrated", {k: (v, 0.0) for k, v in raw.items()}, None),
                 ("Logit adjustment (OOF)", summary(la_splits), la_chosen),
-                ("Logit adjustment + PMI (OOF)", summary(pmi_splits), pmi_chosen)]
+                ("Logit adjustment + PMI (OOF)", summary(pmi_splits), pmi_chosen),
+                ("+ verb weight (OOF)", summary(w_splits), w_chosen),
+                ("+ verb weight, all 29,100 actions (OOF)", summary(all_splits), None)]
     unit = "Top-1 accuracy" if a.task == "AR" else "class-mean Top-5 recall (MT5R)"
     print(f"\n{a.task} {unit} (%), all {n} validation events, {a.n_splits} random halvings x 2 folds "
-          f"(mean ± sd over halvings); verb / noun do not depend on gamma.\n")
+          f"(mean ± sd over halvings); verb / noun do not depend on gamma or w.\n")
     print("| Calibration | Action | Seen | Unseen | Tail | Verb | Noun |")
     print("|---|---|---|---|---|---|---|")
-    for name, s, _ in rows_out:
-        cells = [f"{s[k][0]:.2f} ± {s[k][1]:.2f}" if s[k][1] else f"{s[k][0]:.2f}"
+    for name, s_, _ in rows_out:
+        cells = [f"{s_[k][0]:.2f} ± {s_[k][1]:.2f}" if s_[k][1] else f"{s_[k][0]:.2f}"
                  for k in ("action", "seen", "unseen", "tail", "verb", "noun")]
         print(f"| {name} | " + " | ".join(cells) + " |")
-    for name, _, chosen in rows_out[1:]:
-        print(f"{name}: fold choices (tau_v, tau_n, gamma) = " + ", ".join(f"({x:g}, {y:g}, {z:g})" for x, y, z in chosen))
+    for name, _, chosen in rows_out[1:4]:
+        print(f"{name}: fold choices (tau_v, tau_n, gamma, w) = " +
+              ", ".join("(" + ", ".join(f"{x:g}" for x in c) + ")" for c in chosen))
     print("\nRefit on all validation events (use these for the hidden test; their in-sample scores "
           "are optimistic, the OOF rows above are the estimate):")
-    print(f"  logit adjustment:        tau_v={la_fit[1][0]:g} tau_n={la_fit[1][1]:g}             (in-sample {la_fit[0]:.2f})")
-    print(f"  logit adjustment + PMI:  tau_v={pmi_fit[1][0]:g} tau_n={pmi_fit[1][1]:g} gamma={pmi_fit[1][2]:g}   (in-sample {pmi_fit[0]:.2f})")
+    for name, (value, (tv, tn, g, w)) in fits.items():
+        print(f"  {name:34s} tau_v={tv:g} tau_n={tn:g} gamma={g:g} w={w:g}   (in-sample {value:.2f})")
+    use_all = use_weight and summary(all_splits)["action"][0] > summary(w_splits)["action"][0]
+    print(f"  {'chosen, all 29,100 actions':34s} (in-sample {final_all:.2f})")
+    print(f"Chosen for the hidden test: {'+ verb weight' if use_weight else 'logit adjustment + PMI'}"
+          f"{' over all actions' if use_all else ''} (best out-of-fold row)")
+    tv, tn, g, w = final[1]
     prefix = "--ar" if a.task == "AR" else "--sta"
     runs = " ".join(shlex.quote(r) for r in a.runs)
-    print(f"\nPackaging flags:\n  {prefix}-runs {runs} {prefix}-tau-v {pmi_fit[1][0]:g} {prefix}-tau-n {pmi_fit[1][1]:g} "
-          f"{prefix}-pmi-gamma {pmi_fit[1][2]:g} --pmi-alpha {a.pmi_alpha:g}")
+    print(f"\nPackaging flags (best out-of-fold row):\n  {prefix}-runs {runs} {prefix}-tau-v {tv:g} {prefix}-tau-n {tn:g} "
+          f"{prefix}-pmi-gamma {g:g} {prefix}-verb-weight {w:g} --pmi-alpha {a.pmi_alpha:g}"
+          + (f" {prefix}-all-actions" if use_all else ""))
     print(f"\n({time.time() - t0:.0f} s)")
 
     if a.out:
@@ -281,11 +318,14 @@ def main(argv=None):
             "task": a.task, "metric": label, "runs": a.runs, "seeds": a.seeds, "manifest_dir": str(m_dir),
             "events": n, "cold_start_events": int(cold.sum()), "n_splits": a.n_splits, "taus": taus,
             "gammas": a.gammas, "pmi_alpha": a.pmi_alpha,
-            "rows": {name: s for name, s, _ in rows_out},
-            "fold_choices": {name: c for name, _, c in rows_out[1:]},
-            "refit": {"logit_adjustment": {"tau_v": la_fit[1][0], "tau_n": la_fit[1][1], "in_sample": la_fit[0]},
-                      "logit_adjustment_pmi": {"tau_v": pmi_fit[1][0], "tau_n": pmi_fit[1][1],
-                                               "gamma": pmi_fit[1][2], "in_sample": pmi_fit[0]}},
+            "verb_weights": a.verb_weights,
+            "rows": {name: s_ for name, s_, _ in rows_out},
+            "fold_choices": {name: c for name, _, c in rows_out[1:4]},
+            "refit": {name: {"tau_v": p[0], "tau_n": p[1], "gamma": p[2], "verb_weight": p[3], "in_sample": v}
+                      for name, (v, p) in fits.items()},
+            "final": {"tau_v": tv, "tau_n": tn, "gamma": g, "verb_weight": w, "all_actions": bool(use_all),
+                      "row": "+ verb weight (OOF)" if use_weight else "Logit adjustment + PMI (OOF)",
+                      "in_sample_all_actions": final_all},
         }, indent=2), encoding="utf-8")
         print(f"wrote {out}")
 

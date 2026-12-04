@@ -259,16 +259,17 @@ What this shows:
 Codabench ranks actions from the verb × noun product unless each event carries exactly 100
 `'<verb>,<noun>': score` entries in `action_output`; it then uses those (AR and STA files alike).
 `calibrate_scores` (`epic_starter/calibration.py`) is the one function that is tuned on validation and
-applied to the hidden test: logit adjustment on the verb / noun scores, and log p_v + log p_n + γ · PMI(v, n)
-for the action scores, with the class prior and the PMI from training labels only and the STA cold-start
+applied to the hidden test: logit adjustment on the verb / noun scores, and w · log p_v + log p_n + γ · PMI(v, n)
+for the action scores (w: verb weight; candidates: each event's top-30 verbs × top-30 nouns, or all
+29,100 actions), with the class prior and the PMI from training labels only and the STA cold-start
 events left at their training prior. `scripts/tune_calibration.py --task STA|AR` tunes (τ_v, τ_n, γ) for
 the task's leaderboard metric (STA Action MT5R, AR Action Top-1) on the 3-seed validation ensemble, out of
 fold (video halves stratified by seen / unseen participants, metric once over all 9,466 events, 5 random
 halvings), and refits them on all of validation for the hidden test. Several runs (`--runs A B`) are
 ensembled as in the packager (seed average per model, then the mean of the models' log-softmax).
 `predict_test_probes.py` takes the same runs and parameters (`--ar-runs`, `--ar-tau-v/-n`,
-`--ar-pmi-gamma`; `--sta-runs`, `--sta-tau-v/-n`, `--sta-pmi-gamma`), writes the `action_output` and a
-`submission_info.json`.
+`--ar-pmi-gamma`, `--ar-verb-weight`, `--ar-all-actions`, and the same for `--sta-*`), writes the
+`action_output` and a `submission_info.json`.
 
 Submitted model (H+P+F `factorized_pred_1664`, all three gate fixes), Action MT5R out of fold:
 

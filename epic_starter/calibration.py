@@ -128,6 +128,7 @@ def cold_start_logits(prior, log_pi_v, log_pi_n, tau_v=0.0, tau_n=0.0):
 # tasks: AR Action Top-1, STA Action MT5R). This lets a verb-noun pair term reach the leaderboard:
 #     s(v, n) = log p_v(z_v - tau_v log pi_v) + log p_n(z_n - tau_n log pi_n) + gamma * PMI(v, n)
 # with PMI estimated from TRAINING co-occurrences only. gamma = 0 gives the plain product ranking.
+# A verb weight w (w * log p_v + log p_n) changes how verb and noun confidence trade off in the pairs.
 
 NUM_ACTION_SCORES = 100
 
@@ -157,29 +158,48 @@ def _log_softmax(z):
     return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
 
 
-def action_scores(verb_logits, noun_logits, pair_bonus=None, top=NUM_ACTION_SCORES, k=30):
-    """Best ``top`` (verb, noun) pairs per event under log p_v + log p_n + pair_bonus[v, n].
+def action_scores(verb_logits, noun_logits, pair_bonus=None, top=NUM_ACTION_SCORES, k=30, verb_weight=1.0,
+                  chunk=1024):
+    """Best ``top`` (verb, noun) pairs per event under w * log p_v + log p_n + pair_bonus[v, n].
 
-    Candidates are the top-k verbs x top-k nouns of each event (k * k >= top). Without a pair
-    bonus this is exact for the top ``k`` pairs; with a bonus a pair outside the candidate grid is
-    never chosen, the same approximation as Member 2's study (k = 20). Returns joint IDs
-    (verb * 300 + noun) and scores, both [N, top], sorted by score (ties: lower ID first)."""
+    k: candidates per event are its top-k verbs x top-k nouns (k * k >= top); ``k=None`` scores all
+    97 x 300 actions (exact, in chunks of events). Without a pair bonus and with w = 1 the grid is
+    exact for the top ``k`` pairs; with a bonus a pair outside the grid is never chosen. Returns joint
+    IDs (verb * 300 + noun) and scores, both [N, top], sorted by score (ties: lower ID first)."""
     lv, ln = _log_softmax(verb_logits), _log_softmax(noun_logits)
     if lv.shape[1] != NUM_VERBS or ln.shape[1] != NUM_NOUNS or len(lv) != len(ln):
         raise ValueError("Expected aligned [N, 97] verb and [N, 300] noun scores")
-    if k * k < top or k > NUM_VERBS:
-        raise ValueError("Need top <= k * k and k <= 97")
+    if k is not None and (k * k < top or k > NUM_VERBS):
+        raise ValueError("Need top <= k * k and k <= 97 (or k=None for all actions)")
+    bonus = None if pair_bonus is None else np.asarray(pair_bonus, dtype=np.float64)
     n = len(lv)
-    cv = np.argsort(-lv, axis=1, kind="stable")[:, :k]
-    cn = np.argsort(-ln, axis=1, kind="stable")[:, :k]
-    rows = np.arange(n)[:, None]
-    score = lv[rows, cv][:, :, None] + ln[rows, cn][:, None, :]
-    if pair_bonus is not None:
-        score = score + np.asarray(pair_bonus, dtype=np.float64)[cv[:, :, None], cn[:, None, :]]
-    score = score.reshape(n, -1)
-    ids = (cv[:, :, None] * NUM_NOUNS + cn[:, None, :]).reshape(n, -1)
-    order = np.lexsort((ids, -score), axis=1)[:, :top]
-    return np.take_along_axis(ids, order, axis=1), np.take_along_axis(score, order, axis=1)
+    out_ids = np.zeros((n, top), dtype=np.int64)
+    out_scores = np.zeros((n, top), dtype=np.float64)
+    for lo in range(0, n, chunk):
+        sl = slice(lo, min(n, lo + chunk))
+        if k is None:
+            score = verb_weight * lv[sl][:, :, None] + ln[sl][:, None, :]
+            if bonus is not None:
+                score = score + bonus[None]
+            score = score.reshape(len(score), -1)
+            # best top + 20 by partition, then the exact (score desc, ID asc) order among those: the same
+            # as sorting all 29,100 unless more than 20 actions tie with the last one kept
+            part = np.argpartition(-score, top + 20, axis=1)[:, :top + 20]
+            score = np.take_along_axis(score, part, axis=1)
+            ids = part
+        else:
+            cv = np.argsort(-lv[sl], axis=1, kind="stable")[:, :k]
+            cn = np.argsort(-ln[sl], axis=1, kind="stable")[:, :k]
+            rows = np.arange(len(cv))[:, None]
+            score = verb_weight * lv[sl][rows, cv][:, :, None] + ln[sl][rows, cn][:, None, :]
+            if bonus is not None:
+                score = score + bonus[cv[:, :, None], cn[:, None, :]]
+            score = score.reshape(len(cv), -1)
+            ids = (cv[:, :, None] * NUM_NOUNS + cn[:, None, :]).reshape(len(cv), -1)
+        order = np.lexsort((ids, -score), axis=1)[:, :top]
+        out_ids[sl] = np.take_along_axis(ids, order, axis=1)
+        out_scores[sl] = np.take_along_axis(score, order, axis=1)
+    return out_ids, out_scores
 
 
 def combine_models(model_logits):
@@ -194,13 +214,13 @@ def combine_models(model_logits):
 
 
 def calibrate_scores(verb_logits, noun_logits, log_pi_v, log_pi_n, pmi=None, tau_v=0.0, tau_n=0.0,
-                     gamma=0.0, cold=None, top=NUM_ACTION_SCORES):
+                     gamma=0.0, cold=None, top=NUM_ACTION_SCORES, verb_weight=1.0, k=30):
     """The calibration that is both tuned on validation and submitted, in one place (AR and STA).
 
     Logit adjustment on the verb / noun scores and the PMI pair term on the action scores, for
     every event except the STA cold-start ones (no video before the cutoff: their training prior is
-    kept as it is, ranked by the plain product). Returns adjusted verb / noun scores and the
-    action IDs / scores (``top`` per event)."""
+    kept as it is, ranked by the plain product). verb_weight and k as in action_scores (k=None: all
+    actions). Returns adjusted verb / noun scores and the action IDs / scores (``top`` per event)."""
     zv = np.array(verb_logits, dtype=np.float64)
     zn = np.array(noun_logits, dtype=np.float64)
     cold = np.zeros(len(zv), dtype=bool) if cold is None else np.asarray(cold, dtype=bool)
@@ -212,9 +232,9 @@ def calibrate_scores(verb_logits, noun_logits, log_pi_v, log_pi_n, pmi=None, tau
     ids = np.zeros((len(zv), top), dtype=np.int64)
     scores = np.zeros((len(zv), top), dtype=np.float64)
     bonus = None if (pmi is None or gamma == 0) else gamma * np.asarray(pmi, dtype=np.float64)
-    for rows, b in ((warm, bonus), (cold, None)):
+    for rows, b, w in ((warm, bonus, verb_weight), (cold, None, 1.0)):
         if rows.any():
-            ids[rows], scores[rows] = action_scores(zv[rows], zn[rows], b, top=top)
+            ids[rows], scores[rows] = action_scores(zv[rows], zn[rows], b, top=top, k=k, verb_weight=w)
     return zv, zn, ids, scores
 
 
