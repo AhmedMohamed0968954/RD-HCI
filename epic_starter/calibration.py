@@ -124,8 +124,8 @@ def cold_start_logits(prior, log_pi_v, log_pi_n, tau_v=0.0, tau_n=0.0):
 
 # --- Pairwise action calibration (submitted through the optional ``action_output`` field) ---------
 # Codabench scores actions from p_v * p_n unless each event also carries exactly 100
-# ``'<verb>,<noun>': score`` entries in ``action_output``; then those scores rank the actions.
-# This lets a verb-noun pair term reach the leaderboard:
+# ``'<verb>,<noun>': score`` entries in ``action_output``; then those scores rank the actions (both
+# tasks: AR Action Top-1, STA Action MT5R). This lets a verb-noun pair term reach the leaderboard:
 #     s(v, n) = log p_v(z_v - tau_v log pi_v) + log p_n(z_n - tau_n log pi_n) + gamma * PMI(v, n)
 # with PMI estimated from TRAINING co-occurrences only. gamma = 0 gives the plain product ranking.
 
@@ -182,17 +182,28 @@ def action_scores(verb_logits, noun_logits, pair_bonus=None, top=NUM_ACTION_SCOR
     return np.take_along_axis(ids, order, axis=1), np.take_along_axis(score, order, axis=1)
 
 
-def calibrate_sta(verb_logits, noun_logits, cold, log_pi_v, log_pi_n, pmi=None,
-                  tau_v=0.0, tau_n=0.0, gamma=0.0, top=NUM_ACTION_SCORES):
-    """The STA calibration that is both tuned on validation and submitted, in one place.
+def combine_models(model_logits):
+    """Ensemble of several models' scores for one field: the mean of their log-softmax, so models whose
+    logits have different scales weigh equally. One model is returned unchanged (as float64)."""
+    model_logits = [np.asarray(z, dtype=np.float64) for z in model_logits]
+    if not model_logits or any(z.shape != model_logits[0].shape for z in model_logits):
+        raise ValueError("Expected one or more [N, C] score arrays of the same shape")
+    if len(model_logits) == 1:
+        return model_logits[0]
+    return np.mean([_log_softmax(z) for z in model_logits], axis=0)
+
+
+def calibrate_scores(verb_logits, noun_logits, log_pi_v, log_pi_n, pmi=None, tau_v=0.0, tau_n=0.0,
+                     gamma=0.0, cold=None, top=NUM_ACTION_SCORES):
+    """The calibration that is both tuned on validation and submitted, in one place (AR and STA).
 
     Logit adjustment on the verb / noun scores and the PMI pair term on the action scores, for
-    every event except the cold-start ones (no video before the cutoff: their training prior is
+    every event except the STA cold-start ones (no video before the cutoff: their training prior is
     kept as it is, ranked by the plain product). Returns adjusted verb / noun scores and the
     action IDs / scores (``top`` per event)."""
     zv = np.array(verb_logits, dtype=np.float64)
     zn = np.array(noun_logits, dtype=np.float64)
-    cold = np.asarray(cold, dtype=bool)
+    cold = np.zeros(len(zv), dtype=bool) if cold is None else np.asarray(cold, dtype=bool)
     if cold.shape != (len(zv),):
         raise ValueError("cold must have one entry per event")
     warm = ~cold

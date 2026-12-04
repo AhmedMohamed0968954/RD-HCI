@@ -8,10 +8,15 @@ Final submission (Member 1): pass --sta-runs to take STA from Member 4's best me
 (H+P+F factorized_pred, all three gate fixes; docs/MEMBER4_HYBRID_RESULTS.md). The test_outputs.npz
 of each seed is averaged; cold-start rows already hold the training prior. AR stays the probe ensemble.
 
-With --sta-pmi-gamma > 0 the STA file also carries Codabench's optional ``action_output`` (the 100
-best (verb, noun) scores per event, log p_v + log p_n + gamma * PMI), which the scorer then uses for
-the action metrics. The calibration is ``epic_starter.calibration.calibrate_sta``, the function that
-``scripts/tune_sta_calibration.py`` tunes out of fold on validation; take tau / gamma from there.
+Ensembles: --ar-runs / --sta-runs take one or more run folders (with {seed}); each model is the average
+of its seeds' logits, several models are combined by the mean of their log-softmax
+(``calibration.combine_models``). AR runs are Member 2 probe runs (best.pt, mode read from it).
+
+With --ar-pmi-gamma / --sta-pmi-gamma > 0 the file also carries Codabench's optional ``action_output``
+(the 100 best (verb, noun) scores per event, log p_v + log p_n + gamma * PMI), which the scorer then
+uses for the action metrics (AR Action Top-1, STA Action MT5R). The calibration is
+``epic_starter.calibration.calibrate_scores``, the function ``scripts/tune_calibration.py`` tunes out of
+fold on validation for each task's leaderboard metric; take the runs, taus and gamma from its output.
 Every package also writes ``submission_info.json`` (sources, parameters, commit) next to the zip.
 """
 from __future__ import annotations
@@ -27,8 +32,8 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from epic_starter.calibration import (NUM_VERBS, NUM_NOUNS, action_output_dicts, adjust, calibrate_sta,
-                                      class_log_prior, cold_start_logits, pair_pmi)
+from epic_starter.calibration import (NUM_VERBS, NUM_NOUNS, action_output_dicts, adjust, calibrate_scores,
+                                      class_log_prior, cold_start_logits, combine_models, pair_pmi)
 from epic_starter.data.manifests import read_manifest
 from epic_starter.epic_metrics import save_submission
 from epic_starter.models.factorized_probe import FactorizedAttentiveProbe
@@ -38,18 +43,19 @@ from epic_starter.models.factorized_probe import FactorizedAttentiveProbe
 def predict_ensemble(
     tokens_npy: Path,
     ckpt_paths: list[Path],
-    mode: str,
+    mode: str | None,
     device: torch.device,
     batch_size: int = 512,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Average logits of probe checkpoints; mode=None reads each checkpoint's own probe mode."""
     arr = np.load(tokens_npy, mmap_mode="r")
     n = len(arr)
     v_sum = np.zeros((n, NUM_VERBS), dtype=np.float64)
     n_sum = np.zeros((n, NUM_NOUNS), dtype=np.float64)
 
     for ckpt_p in ckpt_paths:
-        model = FactorizedAttentiveProbe(mode=mode).to(device)
         state = torch.load(ckpt_p, map_location=device, weights_only=False)
+        model = FactorizedAttentiveProbe(mode=mode or state["mode"]).to(device)
         model.load_state_dict(state["model"])
         model.eval()
 
@@ -90,20 +96,38 @@ def main():
     p.add_argument("--results-root", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--seeds", nargs="+", type=int, default=[42, 1, 2])
-    p.add_argument("--sta-tau-v", type=float, default=0.25)
-    p.add_argument("--sta-tau-n", type=float, default=0.50)
-    p.add_argument("--sta-runs", default=None,
-                   help="memory run folder with {seed}, e.g. $EPIC_TEAM/results/sta_memory_hybrid-v3/"
-                        "decoupled_S16_seed{seed}_psteps_3way_HPF_probe_warm_frozenmem_gfix")
-    p.add_argument("--mem-tau-v", type=float, default=0.0, help="logit adjustment on memory STA (default raw)")
-    p.add_argument("--mem-tau-n", type=float, default=0.0)
+    p.add_argument("--ar-runs", nargs="+", default=None,
+                   help="AR probe run folder(s) with {seed} (best.pt); several = ensemble "
+                        "(default: <results-root>/AR_factorized_seed{seed})")
+    p.add_argument("--ar-tau-v", type=float, default=0.0, help="logit adjustment on AR (default none)")
+    p.add_argument("--ar-tau-n", type=float, default=0.0)
+    p.add_argument("--ar-pmi-gamma", type=float, default=0.0,
+                   help="weight of the training PMI in the AR action scores (action_output); 0 = none")
+    p.add_argument("--sta-runs", nargs="+", default=None,
+                   help="memory run folder(s) with {seed} (test_outputs.npz), e.g. $EPIC_TEAM/results/"
+                        "sta_memory_hybrid-v3/decoupled_S16_seed{seed}_psteps_3way_HPF_p1664_warm_frozenmem_gfix; "
+                        "several = ensemble. Without it: Member 2's STA_factorized probes")
+    p.add_argument("--sta-tau-v", type=float, default=None,
+                   help="STA logit adjustment (default 0.25 for the probes, 0 with --sta-runs)")
+    p.add_argument("--sta-tau-n", type=float, default=None, help="(default 0.50 for the probes, 0 with --sta-runs)")
+    p.add_argument("--mem-tau-v", type=float, default=None, help="older name of --sta-tau-v for --sta-runs")
+    p.add_argument("--mem-tau-n", type=float, default=None, help="older name of --sta-tau-n for --sta-runs")
     p.add_argument("--sta-pmi-gamma", type=float, default=0.0,
-                   help="with --sta-runs: weight of the training PMI in the submitted STA action scores "
-                        "(action_output); 0 = no action_output, actions from the verb x noun product")
+                   help="with --sta-runs: weight of the training PMI in the STA action scores (action_output); "
+                        "0 = no action_output, actions from the verb x noun product")
     p.add_argument("--pmi-alpha", type=float, default=0.05, help="PMI count smoothing (as in tuning)")
     args = p.parse_args()
     if args.sta_pmi_gamma and not args.sta_runs:
         p.error("--sta-pmi-gamma needs --sta-runs")
+    for new, old in (("sta_tau_v", "mem_tau_v"), ("sta_tau_n", "mem_tau_n")):
+        if getattr(args, old) is not None:
+            if getattr(args, new) is not None and getattr(args, new) != getattr(args, old):
+                p.error(f"--{new.replace('_', '-')} and --{old.replace('_', '-')} disagree")
+            setattr(args, new, getattr(args, old))
+    default_tau = (0.0, 0.0) if args.sta_runs else (0.25, 0.50)
+    args.sta_tau_v = default_tau[0] if args.sta_tau_v is None else args.sta_tau_v
+    args.sta_tau_n = default_tau[1] if args.sta_tau_n is None else args.sta_tau_n
+    args.ar_runs = args.ar_runs or [str(Path(args.results_root) / "AR_factorized_seed{seed}")]
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     m_dir = Path(args.manifest_dir)
@@ -118,22 +142,34 @@ def main():
     assert list(test_idx["narration_id"]) == expected_ids, "test_events_index.csv order mismatch!"
     use_prior = test_idx["sta_use_prior"].astype(bool).to_numpy()
 
-    # 1. AR 3-seed ensemble (tau = 0, 0)
-    ar_ckpts = [r_root / f"AR_factorized_seed{s}" / "best.pt" for s in args.seeds]
-    ar_v, ar_n = predict_ensemble(f_dir / "ar_test_tokens.npy", ar_ckpts, "factorized", device)
+    log_pi_v = class_log_prior([r["verb"] for r in train_sta], NUM_VERBS)
+    log_pi_n = class_log_prior([r["noun"] for r in train_sta], NUM_NOUNS)
+    pmi = pair_pmi([r["verb"] for r in train_sta], [r["noun"] for r in train_sta], alpha=args.pmi_alpha)
+
+    # 1. AR: seed ensemble per probe run, models combined, then calibrate_scores (as tuned on validation)
+    train_ar = read_manifest(m_dir / "train_ar.jsonl")
+    log_pi_v_ar = class_log_prior([r["verb"] for r in train_ar], NUM_VERBS)
+    log_pi_n_ar = class_log_prior([r["noun"] for r in train_ar], NUM_NOUNS)
+    pmi_ar = pair_pmi([r["verb"] for r in train_ar], [r["noun"] for r in train_ar], alpha=args.pmi_alpha)
+    models = [predict_ensemble(f_dir / "ar_test_tokens.npy",
+                               [Path(run.format(seed=s)) / "best.pt" for s in args.seeds], None, device)
+              for run in args.ar_runs]
+    ar_v, ar_n, ar_ids, ar_scores = calibrate_scores(
+        combine_models([m[0] for m in models]), combine_models([m[1] for m in models]),
+        log_pi_v_ar, log_pi_n_ar, pmi_ar, tau_v=args.ar_tau_v, tau_n=args.ar_tau_n, gamma=args.ar_pmi_gamma)
+    ar_v, ar_n = ar_v.astype(np.float32), ar_n.astype(np.float32)
+    ar_actions = action_output_dicts(ar_ids, ar_scores) if args.ar_pmi_gamma else None
 
     sta_actions = None
     if args.sta_runs:
-        # 2. Final STA: Member 4's memory model, 3-seed average (cold-start rows = training prior)
-        sta_v, sta_n, cold = load_sta_runs(args.sta_runs, args.seeds, expected_ids)
-        if not np.array_equal(cold, use_prior):
-            raise ValueError("cold-start rows differ from test_events_index.csv")
-        log_pi_v = class_log_prior([r["verb"] for r in train_sta], NUM_VERBS)
-        log_pi_n = class_log_prior([r["noun"] for r in train_sta], NUM_NOUNS)
-        pmi = pair_pmi([r["verb"] for r in train_sta], [r["noun"] for r in train_sta], alpha=args.pmi_alpha)
-        sta_v, sta_n, act_ids, act_scores = calibrate_sta(
-            sta_v, sta_n, cold, log_pi_v, log_pi_n, pmi,
-            tau_v=args.mem_tau_v, tau_n=args.mem_tau_n, gamma=args.sta_pmi_gamma)
+        # 2. Final STA: memory model(s), seed average per run (cold-start rows = training prior)
+        runs = [load_sta_runs(run, args.seeds, expected_ids) for run in args.sta_runs]
+        cold = runs[0][2]
+        if any(not np.array_equal(r[2], cold) for r in runs) or not np.array_equal(cold, use_prior):
+            raise ValueError("cold-start rows differ between runs or from test_events_index.csv")
+        sta_v, sta_n, act_ids, act_scores = calibrate_scores(
+            combine_models([r[0] for r in runs]), combine_models([r[1] for r in runs]), log_pi_v, log_pi_n, pmi,
+            tau_v=args.sta_tau_v, tau_n=args.sta_tau_n, gamma=args.sta_pmi_gamma, cold=cold)
         sta_v, sta_n = sta_v.astype(np.float32), sta_n.astype(np.float32)
         if args.sta_pmi_gamma:
             sta_actions = action_output_dicts(act_ids, act_scores)
@@ -142,8 +178,6 @@ def main():
         sta_ckpts = [r_root / f"STA_factorized_seed{s}" / "best.pt" for s in args.seeds]
         sta_v, sta_n = predict_ensemble(f_dir / "sta_obs_test_tokens.npy", sta_ckpts, "factorized", device)
 
-        log_pi_v = class_log_prior([r["verb"] for r in train_sta], NUM_VERBS)
-        log_pi_n = class_log_prior([r["noun"] for r in train_sta], NUM_NOUNS)
         sta_v = adjust(sta_v, log_pi_v, tau=args.sta_tau_v).astype(np.float32)
         sta_n = adjust(sta_n, log_pi_n, tau=args.sta_tau_n).astype(np.float32)
 
@@ -153,6 +187,9 @@ def main():
         sta_n[use_prior] = cs_n
 
     ar_preds = [{"narration_id": nid, "verb_output": ar_v[i], "noun_output": ar_n[i]} for i, nid in enumerate(expected_ids)]
+    if ar_actions is not None:
+        for row, actions in zip(ar_preds, ar_actions):
+            row["action_output"] = actions
     sta_preds = [{"narration_id": nid, "verb_output": sta_v[i], "noun_output": sta_n[i]} for i, nid in enumerate(expected_ids)]
     if sta_actions is not None:
         for row, actions in zip(sta_preds, sta_actions):
@@ -160,28 +197,29 @@ def main():
 
     zip_path = save_submission(ar_preds, sta_preds, expected_ids, args.out_dir)
     write_record(Path(args.out_dir) / "submission_info.json", args, len(expected_ids), int(use_prior.sum()),
-                 sta_actions is not None)
+                 ar_actions is not None, sta_actions is not None)
+    extras = [name for name, on in (("AR action_output", ar_actions), ("STA action_output", sta_actions)) if on is not None]
     print(f"Validated Codabench submission saved to: {zip_path} ({len(expected_ids)} events, {use_prior.sum()} cold-start STA"
-          f"{', STA action_output' if sta_actions is not None else ''})")
+          + "".join(", " + e for e in extras) + ")")
 
 
-def write_record(path: Path, args, events: int, cold: int, action_output: bool):
+def write_record(path: Path, args, events: int, cold: int, ar_action_output: bool, sta_action_output: bool):
     """What went into the zip, so a leaderboard entry can be traced back to its sources."""
     try:
         commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
                                 cwd=Path(__file__).resolve().parents[1], check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         commit = None
-    sta = ({"source": args.sta_runs, "seeds": args.seeds, "tau_v": args.mem_tau_v, "tau_n": args.mem_tau_n,
-            "pmi_gamma": args.sta_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": action_output}
+    sta = ({"source": args.sta_runs, "seeds": args.seeds, "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n,
+            "pmi_gamma": args.sta_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": sta_action_output}
            if args.sta_runs else
            {"source": str(Path(args.results_root) / "STA_factorized_seed{seed}"), "seeds": args.seeds,
             "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n, "action_output": False})
     path.write_text(json.dumps({
         "events": events, "cold_start_sta_events": cold, "git_commit": commit,
         "manifest_dir": args.manifest_dir, "feature_dir": args.feature_dir,
-        "ar": {"source": str(Path(args.results_root) / "AR_factorized_seed{seed}"), "seeds": args.seeds,
-               "tau_v": 0.0, "tau_n": 0.0},
+        "ar": {"source": args.ar_runs, "seeds": args.seeds, "tau_v": args.ar_tau_v, "tau_n": args.ar_tau_n,
+               "pmi_gamma": args.ar_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": ar_action_output},
         "sta": sta}, indent=2), encoding="utf-8")
 
 
