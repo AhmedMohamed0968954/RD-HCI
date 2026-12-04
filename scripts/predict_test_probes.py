@@ -7,10 +7,17 @@ and saves a validated submission.zip via epic_starter.epic_metrics.save_submissi
 Final submission (Member 1): pass --sta-runs to take STA from Member 4's best memory model instead
 (H+P+F factorized_pred, all three gate fixes; docs/MEMBER4_HYBRID_RESULTS.md). The test_outputs.npz
 of each seed is averaged; cold-start rows already hold the training prior. AR stays the probe ensemble.
+
+With --sta-pmi-gamma > 0 the STA file also carries Codabench's optional ``action_output`` (the 100
+best (verb, noun) scores per event, log p_v + log p_n + gamma * PMI), which the scorer then uses for
+the action metrics. The calibration is ``epic_starter.calibration.calibrate_sta``, the function that
+``scripts/tune_sta_calibration.py`` tunes out of fold on validation; take tau / gamma from there.
+Every package also writes ``submission_info.json`` (sources, parameters, commit) next to the zip.
 """
 from __future__ import annotations
 import argparse
 import json
+import subprocess
 import json.encoder
 json.encoder.c_make_encoder = None
 from pathlib import Path
@@ -20,7 +27,8 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from epic_starter.calibration import NUM_VERBS, NUM_NOUNS, adjust, class_log_prior, cold_start_logits
+from epic_starter.calibration import (NUM_VERBS, NUM_NOUNS, action_output_dicts, adjust, calibrate_sta,
+                                      class_log_prior, cold_start_logits, pair_pmi)
 from epic_starter.data.manifests import read_manifest
 from epic_starter.epic_metrics import save_submission
 from epic_starter.models.factorized_probe import FactorizedAttentiveProbe
@@ -89,7 +97,13 @@ def main():
                         "decoupled_S16_seed{seed}_psteps_3way_HPF_probe_warm_frozenmem_gfix")
     p.add_argument("--mem-tau-v", type=float, default=0.0, help="logit adjustment on memory STA (default raw)")
     p.add_argument("--mem-tau-n", type=float, default=0.0)
+    p.add_argument("--sta-pmi-gamma", type=float, default=0.0,
+                   help="with --sta-runs: weight of the training PMI in the submitted STA action scores "
+                        "(action_output); 0 = no action_output, actions from the verb x noun product")
+    p.add_argument("--pmi-alpha", type=float, default=0.05, help="PMI count smoothing (as in tuning)")
     args = p.parse_args()
+    if args.sta_pmi_gamma and not args.sta_runs:
+        p.error("--sta-pmi-gamma needs --sta-runs")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     m_dir = Path(args.manifest_dir)
@@ -108,16 +122,21 @@ def main():
     ar_ckpts = [r_root / f"AR_factorized_seed{s}" / "best.pt" for s in args.seeds]
     ar_v, ar_n = predict_ensemble(f_dir / "ar_test_tokens.npy", ar_ckpts, "factorized", device)
 
+    sta_actions = None
     if args.sta_runs:
         # 2. Final STA: Member 4's memory model, 3-seed average (cold-start rows = training prior)
         sta_v, sta_n, cold = load_sta_runs(args.sta_runs, args.seeds, expected_ids)
         if not np.array_equal(cold, use_prior):
             raise ValueError("cold-start rows differ from test_events_index.csv")
-        if args.mem_tau_v or args.mem_tau_n:
-            log_pi_v = class_log_prior([r["verb"] for r in train_sta], NUM_VERBS)
-            log_pi_n = class_log_prior([r["noun"] for r in train_sta], NUM_NOUNS)
-            sta_v[~cold] = adjust(sta_v[~cold], log_pi_v, tau=args.mem_tau_v)
-            sta_n[~cold] = adjust(sta_n[~cold], log_pi_n, tau=args.mem_tau_n)
+        log_pi_v = class_log_prior([r["verb"] for r in train_sta], NUM_VERBS)
+        log_pi_n = class_log_prior([r["noun"] for r in train_sta], NUM_NOUNS)
+        pmi = pair_pmi([r["verb"] for r in train_sta], [r["noun"] for r in train_sta], alpha=args.pmi_alpha)
+        sta_v, sta_n, act_ids, act_scores = calibrate_sta(
+            sta_v, sta_n, cold, log_pi_v, log_pi_n, pmi,
+            tau_v=args.mem_tau_v, tau_n=args.mem_tau_n, gamma=args.sta_pmi_gamma)
+        sta_v, sta_n = sta_v.astype(np.float32), sta_n.astype(np.float32)
+        if args.sta_pmi_gamma:
+            sta_actions = action_output_dicts(act_ids, act_scores)
     else:
         # 2. STA 3-seed ensemble + marginal logit adjustment + cold-start prior (tau=0 for cutoff < 0)
         sta_ckpts = [r_root / f"STA_factorized_seed{s}" / "best.pt" for s in args.seeds]
@@ -135,9 +154,35 @@ def main():
 
     ar_preds = [{"narration_id": nid, "verb_output": ar_v[i], "noun_output": ar_n[i]} for i, nid in enumerate(expected_ids)]
     sta_preds = [{"narration_id": nid, "verb_output": sta_v[i], "noun_output": sta_n[i]} for i, nid in enumerate(expected_ids)]
+    if sta_actions is not None:
+        for row, actions in zip(sta_preds, sta_actions):
+            row["action_output"] = actions
 
     zip_path = save_submission(ar_preds, sta_preds, expected_ids, args.out_dir)
-    print(f"Validated Codabench submission saved to: {zip_path} ({len(expected_ids)} events, {use_prior.sum()} cold-start STA)")
+    write_record(Path(args.out_dir) / "submission_info.json", args, len(expected_ids), int(use_prior.sum()),
+                 sta_actions is not None)
+    print(f"Validated Codabench submission saved to: {zip_path} ({len(expected_ids)} events, {use_prior.sum()} cold-start STA"
+          f"{', STA action_output' if sta_actions is not None else ''})")
+
+
+def write_record(path: Path, args, events: int, cold: int, action_output: bool):
+    """What went into the zip, so a leaderboard entry can be traced back to its sources."""
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                                cwd=Path(__file__).resolve().parents[1], check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
+    sta = ({"source": args.sta_runs, "seeds": args.seeds, "tau_v": args.mem_tau_v, "tau_n": args.mem_tau_n,
+            "pmi_gamma": args.sta_pmi_gamma, "pmi_alpha": args.pmi_alpha, "action_output": action_output}
+           if args.sta_runs else
+           {"source": str(Path(args.results_root) / "STA_factorized_seed{seed}"), "seeds": args.seeds,
+            "tau_v": args.sta_tau_v, "tau_n": args.sta_tau_n, "action_output": False})
+    path.write_text(json.dumps({
+        "events": events, "cold_start_sta_events": cold, "git_commit": commit,
+        "manifest_dir": args.manifest_dir, "feature_dir": args.feature_dir,
+        "ar": {"source": str(Path(args.results_root) / "AR_factorized_seed{seed}"), "seeds": args.seeds,
+               "tau_v": 0.0, "tau_n": 0.0},
+        "sta": sta}, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
