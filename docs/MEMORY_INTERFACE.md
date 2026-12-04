@@ -278,6 +278,11 @@ The PMI term improves every action column; the verb MT5R drops because the joint
 (the pair term then corrects the actions). Refit on all of validation: τ_v = 0.2, τ_n = 0.6, γ = 0.25.
 The logit-adjustment row reproduces Member 2's out-of-fold number (6.63 ± 0.14).
 
+Hidden test (Codabench submission 1082491, 4 December, `action_output` with these parameters): STA Action
+MT5R **11.78** (verb 29.80, noun 30.83; unseen participants 13.87, tail 9.23); AR from the same package
+38.26 Action Top-1. Test scores are higher than on our validation split, whose three held-out participants
+make it harder (in the course test only P18 and P32 are unseen).
+
 Caveats (also for the report):
 
 - **Selection on validation:** the best epoch of every run (stage 1 and stage 2) and the configuration
