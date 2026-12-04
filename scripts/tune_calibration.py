@@ -273,7 +273,9 @@ def main(argv=None):
         check = score(ya, calibrated(*params)[0], metric)
         if abs(check - value) > 1e-6:
             raise RuntimeError(f"{name}: cached grid {value:.4f} != calibrate_scores {check:.4f}")
-    final = fits["logit_adjustment_pmi_verb_weight"]
+    # the hidden-test parameters come from the best out-of-fold row (the verb weight only if it helped there)
+    use_weight = summary(w_splits)["action"][0] > summary(pmi_splits)["action"][0]
+    final = fits["logit_adjustment_pmi_verb_weight" if use_weight else "logit_adjustment_pmi"]
     final_all = score(ya, calibrated(*final[1], k=None)[0], metric)
 
     rows_out = [("Uncalibrated", {k: (v, 0.0) for k, v in raw.items()}, None),
@@ -297,8 +299,10 @@ def main(argv=None):
           "are optimistic, the OOF rows above are the estimate):")
     for name, (value, (tv, tn, g, w)) in fits.items():
         print(f"  {name:34s} tau_v={tv:g} tau_n={tn:g} gamma={g:g} w={w:g}   (in-sample {value:.2f})")
-    print(f"  {'same, all 29,100 actions':34s} (in-sample {final_all:.2f})")
-    use_all = summary(all_splits)["action"][0] > summary(w_splits)["action"][0]
+    use_all = use_weight and summary(all_splits)["action"][0] > summary(w_splits)["action"][0]
+    print(f"  {'chosen, all 29,100 actions':34s} (in-sample {final_all:.2f})")
+    print(f"Chosen for the hidden test: {'+ verb weight' if use_weight else 'logit adjustment + PMI'}"
+          f"{' over all actions' if use_all else ''} (best out-of-fold row)")
     tv, tn, g, w = final[1]
     prefix = "--ar" if a.task == "AR" else "--sta"
     runs = " ".join(shlex.quote(r) for r in a.runs)
@@ -320,6 +324,7 @@ def main(argv=None):
             "refit": {name: {"tau_v": p[0], "tau_n": p[1], "gamma": p[2], "verb_weight": p[3], "in_sample": v}
                       for name, (v, p) in fits.items()},
             "final": {"tau_v": tv, "tau_n": tn, "gamma": g, "verb_weight": w, "all_actions": bool(use_all),
+                      "row": "+ verb weight (OOF)" if use_weight else "Logit adjustment + PMI (OOF)",
                       "in_sample_all_actions": final_all},
         }, indent=2), encoding="utf-8")
         print(f"wrote {out}")
