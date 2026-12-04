@@ -1,7 +1,10 @@
 # Shared setup for the STA memory Slurm jobs (Member 3). Sourced, not run.
-# Defaults point at the team folders; override any of them in ~/.bashrc.
+# Set EPIC_TEAM (the shared team folder: features/, cache/, results/, manifests/) once in ~/.bashrc,
+#   export EPIC_TEAM=<team scratch folder>/epic-kitchens/team
+# or EPIC_WORK, in which case EPIC_TEAM defaults to $EPIC_WORK/team (as in Member 2's scripts).
 export EPIC_PROJECT="${EPIC_PROJECT:-${VSC_DATA:?VSC_DATA is not set}/epic-kitchens}"
-export EPIC_TEAM="${EPIC_TEAM:-/lustre1/scratch/394/vsc39484/epic-kitchens/team}"
+export EPIC_TEAM="${EPIC_TEAM:-${EPIC_WORK:+$EPIC_WORK/team}}"
+: "${EPIC_TEAM:?Set EPIC_TEAM (shared team folder) or EPIC_WORK in ~/.bashrc, see scripts/sta_memory_env.sh}"
 export EPIC_FEATURES="${EPIC_FEATURES:-$EPIC_TEAM/features/vjepa21_vitl384_f16}"
 # Team split (Member 1's hybrid-v3) and Member 2's probe trained on it (seed 42). The probe, its probe
 # steps and the manifests must come from the same split: train_sta_memory.py refuses a probe trained on

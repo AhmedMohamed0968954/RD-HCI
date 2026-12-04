@@ -103,7 +103,7 @@ refuses training events from the split's unseen participants (`summary.json`).
 
 ## Run (CPU, the data environment from `check_data.slurm`; no GPU needed)
 
-Paths default to the team folders (`scripts/sta_memory_env.sh`); nothing to set up. Submit
+Set `EPIC_TEAM` (the shared team folder) once in `~/.bashrc`; the other paths default to folders inside it (`scripts/sta_memory_env.sh`). Submit
 from the repository root:
 
 ```bash
