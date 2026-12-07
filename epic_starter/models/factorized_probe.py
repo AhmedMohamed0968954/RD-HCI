@@ -1,5 +1,6 @@
 """Member 2: TokenBank mmap reader + Factorized Spatiotemporal Attentive Probe (AR & STA)."""
 from __future__ import annotations
+import math
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -115,6 +116,7 @@ class FactorizedAttentiveProbe(nn.Module):
         num_nouns: int = 300,
         dropout: float = 0.2,
         mode: str = "factorized",
+        num_spat_tokens: int = 16,
     ):
         super().__init__()
         valid_modes = {"factorized", "factorized_pred", "factorized_pred_1664", "pred_17_only", "full_attn", "mean_pool", "split_mean_mlp"}
@@ -123,19 +125,21 @@ class FactorizedAttentiveProbe(nn.Module):
         self.embed_dim = embed_dim
         self.mode = mode
         self.num_queries = num_queries
+        self.num_spat_tokens = int(num_spat_tokens)
+        self.num_tokens = 8 + self.num_spat_tokens
 
         self.temp_pos = nn.Parameter(torch.randn(1, 8, embed_dim) * 0.02)
-        self.spat_pos = nn.Parameter(torch.randn(1, 16, embed_dim) * 0.02)
+        self.spat_pos = nn.Parameter(torch.randn(1, self.num_spat_tokens, embed_dim) * 0.02)
 
         if mode == "split_mean_mlp":
             # Dynamically match trainable parameter count of "factorized" within < 1%
             ref = FactorizedAttentiveProbe(
                 embed_dim=embed_dim, num_queries=num_queries, num_heads=num_heads,
                 num_verbs=num_verbs, num_nouns=num_nouns, dropout=dropout, mode="factorized",
+                num_spat_tokens=self.num_spat_tokens,
             )
             target_params = sum(p.numel() for p in ref.parameters() if p.requires_grad)
-            # Non-MLP params: temp_pos(8d) + spat_pos(16d) + 4*LN(d) + heads((d+1)*(V+N)) + out_bias(2d)
-            non_mlp = (8 + 16) * embed_dim + 8 * embed_dim + (embed_dim + 1) * (num_verbs + num_nouns) + 2 * embed_dim
+            non_mlp = self.num_tokens * embed_dim + 8 * embed_dim + (embed_dim + 1) * (num_verbs + num_nouns) + 2 * embed_dim
             per_hidden = 4 * embed_dim + 3  # Linear(2d, h) + LN(h) + Linear(h, 2d)
             d_hidden = max(64, round((target_params - non_mlp) / per_hidden))
             self.ln_temp_split = nn.LayerNorm(embed_dim)
@@ -160,9 +164,10 @@ class FactorizedAttentiveProbe(nn.Module):
             self.noun_type_emb = nn.Parameter(torch.randn(1, 2, embed_dim) * 0.02)
             # Initialized so Verb favors E_temp (+1.0) but can still read active hand-object layout in E_spat (0.0),
             # and Noun favors E_spat (+1.0) while retaining temporal context (0.0)
-            v_bias = torch.zeros(num_queries, 24)
-            v_bias[:, :8] = 1.0
-            n_bias = torch.zeros(num_queries, 24)
+            v_bias = torch.zeros(num_queries, self.num_tokens)
+            v_init = 1.0 if self.num_spat_tokens == 16 else (math.log(self.num_spat_tokens / 8.0) + 0.3)
+            v_bias[:, :8] = v_init
+            n_bias = torch.zeros(num_queries, self.num_tokens)
             n_bias[:, 8:] = 1.0
             self.verb_attn_bias = nn.Parameter(v_bias)
             self.noun_attn_bias = nn.Parameter(n_bias)
@@ -222,8 +227,8 @@ class FactorizedAttentiveProbe(nn.Module):
         pred_tokens: torch.Tensor | None = None,
         return_attn: bool = False,
     ):
-        if tokens.ndim != 3 or tokens.size(1) != 24 or tokens.size(2) != self.embed_dim:
-            raise ValueError(f"Expected [B, 24, {self.embed_dim}] tokens, got {tuple(tokens.shape)}")
+        if tokens.ndim != 3 or tokens.size(1) != self.num_tokens or tokens.size(2) != self.embed_dim:
+            raise ValueError(f"Expected [B, {self.num_tokens}, {self.embed_dim}] tokens, got {tuple(tokens.shape)}")
 
         e_temp = tokens[:, :8, :] + self.temp_pos
         e_spat = tokens[:, 8:, :] + self.spat_pos

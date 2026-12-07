@@ -141,7 +141,9 @@ def main():
     prior_v_logits = torch.log(torch.tensor(priors["verb_output"], dtype=torch.float32) + 1e-8)
     prior_n_logits = torch.log(torch.tensor(priors["noun_output"], dtype=torch.float32) + 1e-8)
 
-    model = FactorizedAttentiveProbe(mode=args.mode).to(device)
+    sample_tok = train_ds[0][0]
+    num_spat_tokens = int(sample_tok.shape[0]) - 8
+    model = FactorizedAttentiveProbe(mode=args.mode, num_spat_tokens=num_spat_tokens).to(device)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     config = {
@@ -150,6 +152,7 @@ def main():
         "trainable_parameters": int(trainable_params),
         "train_events": len(train_ds),
         "val_events": len(val_ds),
+        "num_spat_tokens": num_spat_tokens,
     }
     (out_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     print(f"[{args.task} | {args.mode}] Params: {total_params:,} (trainable: {trainable_params:,})")
@@ -184,7 +187,7 @@ def main():
         if args.train_on_val:            # validation events are in training: no selection, no scores
             print(f"Epoch {epoch:02d} | Loss: {total_loss / max(1, steps):.4f} (train + validation)", flush=True)
             if epoch == last_epoch:
-                torch.save({"model": model.state_dict(), "mode": args.mode, "task": args.task, "epoch": int(epoch),
+                torch.save({"model": model.state_dict(), "mode": args.mode, "task": args.task, "num_spat_tokens": num_spat_tokens, "epoch": int(epoch),
                             "trained_on": "train + validation", "metrics": None}, out_dir / "best.pt")
             continue
 
@@ -237,7 +240,7 @@ def main():
         if primary > best_score:
             best_score = primary
             torch.save(
-                {"model": model.state_dict(), "mode": args.mode, "task": args.task, "epoch": int(epoch), "metrics": metrics},
+                {"model": model.state_dict(), "mode": args.mode, "task": args.task, "num_spat_tokens": num_spat_tokens, "epoch": int(epoch), "metrics": metrics},
                 out_dir / "best.pt",
             )
             np.savez(

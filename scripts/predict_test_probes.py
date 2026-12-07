@@ -55,7 +55,7 @@ def predict_ensemble(
 
     for ckpt_p in ckpt_paths:
         state = torch.load(ckpt_p, map_location=device, weights_only=False)
-        model = FactorizedAttentiveProbe(mode=mode or state["mode"]).to(device)
+        model = FactorizedAttentiveProbe(mode=mode or state["mode"], num_spat_tokens=state.get("num_spat_tokens", 16)).to(device)
         model.load_state_dict(state["model"])
         model.eval()
 
