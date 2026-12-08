@@ -147,6 +147,13 @@ def extract_video_ar(
         finalize(wi)
     flush()
 
+    empty_idx = np.flatnonzero(ar_clip_end_s < 0.0)
+    if empty_idx.size > 0:
+        bad_ids = [ev_list[int(i)][0].narration_id for i in empty_idx[:5]]
+        raise RuntimeError(
+            f"Empty AR window(s) in {video_path.name}: {empty_idx.size}/{n_ev} clips had no frames (e.g. {bad_ids})"
+        )
+
     return {
         "narration_id": np.array([ev.narration_id for ev, _ in ev_list]),
         "is_test": np.array([is_t for _, is_t in ev_list], dtype=bool),
